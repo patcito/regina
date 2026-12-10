@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Connect Regina desktop, mobile, and remote hosts over a private network.">
+  <title>Tailscale and Headscale · Regina</title>
+  <link rel="icon" href="../../media/regina.png">
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top wrap">
+    <a class="brand" href="../../"><img src="../../media/regina.png" alt="" width="34" height="34"> Regina</a>
+    <nav aria-label="Main"><a href="../">Docs</a><a href="../../#demo">Demos</a><a href="https://github.com/patcito/regina">GitHub ↗</a></nav>
+  </header>
+  <main class="wrap" id="main">
+    <div class="docs-title"><h1>Tailscale and Headscale</h1><p>Connect Regina desktop, mobile, and remote hosts over a private network.</p></div>
+    <div class="docs-layout">
+      <nav class="docs-toc" aria-label="Documentation">
+        <a href="../">Quick start</a><a href="../desktop/">Desktop guide</a><a href="../mobile/">Mobile guide</a><a href="../cli/">CLI and agent skills</a><a href="../network/" aria-current="page">Tailscale and Headscale</a><a href="../#integrations">Integrations</a>
+      </nav>
+      <div class="docs-content">
+        <section id="choose">
+          <h2>Choose your private network</h2>
+          <p>Tailscale and Headscale provide the network between your devices. Regina Core runs the terminal sessions on the machines you choose. Both approaches use the Tailscale client on desktops, servers, and phones.</p>
+          <ul>
+            <li><a href="#tailscale">Tailscale</a> uses Tailscale’s hosted control plane. Sign your devices into the same tailnet.</li>
+            <li><a href="#headscale">Headscale</a> is a self-hosted control plane for Tailscale clients. Point every participant at the same Headscale server.</li>
+          </ul>
+          <p>Install Regina Core under the account that owns the remote terminals. Install the desktop or mobile app on the viewing device. QUIC uses UDP between those devices. The control server handles membership and coordination. A DERP relay may carry traffic when peers cannot take a direct network path.</p>
+        </section>
+        <section id="tailscale">
+          <h2>Set up with Tailscale</h2>
+          <ol>
+            <li>Install Tailscale on the core host, your desktop and your phone. On Linux, run <code>sudo tailscale up</code> and complete sign-in. On desktop and mobile, sign in through the app.</li>
+            <li>Confirm that the devices appear in the same tailnet. On the core host, run <code>tailscale ip -4</code> to get its private address.</li>
+            <li>Allow approved clients to reach the core’s UDP port in your tailnet policy and host firewall. Continue to <a href="#core">configure the Regina listener</a>.</li>
+          </ol>
+          <p><a href="https://tailscale.com/docs/how-to/quickstart">Tailscale quickstart</a> · <a href="https://tailscale.com/docs/features/access-control/grants">Tailscale grants and protocol-specific access</a></p>
+        </section>
+        <section id="headscale">
+          <h2>Set up with Headscale</h2>
+          <ol>
+            <li>Deploy Headscale following its official server guide. Give the control endpoint a stable HTTPS URL and a valid certificate. Set up users or tags and policy before adding devices.</li>
+            <li>On each Linux core or desktop client, enroll the Tailscale client with the Headscale server. Complete registration in the browser or use the administrator’s enrollment flow.</li>
+          </ol>
+          <pre><code>sudo tailscale up --login-server=https://headscale.example.com
+        tailscale status
+        tailscale ip -4</code></pre>
+          <p>On Android, use Tailscale’s <strong>Use an alternate server</strong> option and enter the same HTTPS URL. On iOS and macOS, follow the custom-server flow for your client version. Turn on DNS acceptance if your deployment expects private names to resolve through MagicDNS. Once the device is registered, continue to <a href="#core">configure the Regina listener</a>.</p>
+          <p><a href="https://headscale.net/stable/">Headscale installation</a> · <a href="https://headscale.net/stable/usage/getting-started/">Client enrollment</a> · <a href="https://headscale.net/stable/usage/connect/android/">Android</a> · <a href="https://headscale.net/stable/usage/connect/apple/">Apple devices</a></p>
+        </section>
+        <section id="core">
+          <h2>Configure Regina on the private network</h2>
+          <p>On the core host, run <code>rgn pair --dry-run</code> to check what the assisted setup proposes. It can select the host’s tailnet address and generate a random secret when the listener is not configured. Review the bind, then run <code>rgn pair</code> interactively to set it up and pair. For a managed install, edit the configuration at its source instead.</p>
+          <p>For a manual setup, use <code>~/.config/regina-core/config.toml</code> or the corresponding <code>XDG_CONFIG_HOME</code> path. Keep existing settings and protect the file with mode <code>0600</code>. Replace the placeholders with the actual private address and a random secret of at least 16 characters, for example one generated by <code>openssl rand -hex 32</code>.</p>
+          <pre><code>quic_listen = "&lt;core-tailnet-ip&gt;:4433"
+        quic_auth_token = "&lt;random-secret&gt;"
+        # Optional pinned TLS transport where UDP is blocked.
+        # tcp_listen = "&lt;core-tailnet-ip&gt;:4433"</code></pre>
+          <p>Allow UDP 4433 only from approved clients to the core host, replacing the port if you chose a different one. Allow TCP 4433 only if you configured the direct TLS listener. Restrict both the private-network policy and the host firewall, and bind to the private address. On Linux with a conventional Tailscale interface, an nftables rule can match <code>iifname "tailscale0" udp dport 4433 counter accept</code> in the appropriate input chain. Adapt it to your existing firewall and naming.</p>
+          <p>Start the core with <code>rgn server start</code>, or restart it after a config edit. Use your existing service manager if the core is supervisor-managed. Run <code>rgn pair</code> on this host and scan the QR with each trusted app. The pairing data carries a pinned certificate fingerprint and the core authentication token. Treat the QR as a password.</p>
+          <p>For a desktop CLI that discovers hosts over SSH, configure the matching token on its local core and add the remote host with <code>rgn machine add --name buildbox user@host</code>. Keep OpenSSH access only for clients that need it. Direct TCP is an option for paired clients. SSH fallback is a distinct desktop/CLI path that depends on a working SSH machine entry.</p>
+        </section>
+        <section id="deployment">
+          <h2>A tested Headscale deployment</h2>
+          <p>We use one Headscale controller behind an HTTPS reverse proxy, an embedded DERP relay, and MagicDNS for private host names. The laptop, Linux VMs, and Android phone enroll in that controller. Each VM runs Regina Core under the account that owns its terminals, managed by systemd.</p>
+          <p>Network rules allow approved client identities to reach the VMs’ QUIC port, and each VM also limits that port to the tailnet interface. We use regular OpenSSH on the tailnet for administration. The controller’s HTTPS and relay/STUN endpoints are separate from the Regina ports on the VMs. The controller’s proxy, relay and DNS choices are deployment options.</p>
+        </section>
+        <section id="verify">
+          <h2>Verify connectivity and diagnose fallback</h2>
+          <ol>
+            <li>Check membership with <code>tailscale status</code>. From a client with the CLI installed, try <code>tailscale ping &lt;core-tailnet-name&gt;</code>. This checks the peer path. It does not prove that Regina’s service port is reachable.</li>
+            <li>On Linux, use <code>ss -lun</code> for QUIC and <code>ss -ltn</code> for optional TCP. Confirm the configured port is bound to the private address. Check <code>rgn server status --json</code> for the core version and advertised addresses.</li>
+            <li>Open an actual Regina session. If the desktop uses SSH as a fallback, it can connect even when QUIC is unavailable. Use host UDP counters or transport diagnostics while attaching to verify the QUIC traffic.</li>
+          </ol>
+          <p>If there are no UDP packets during an attempted connection, check the selected network, policy and the listener. If the app reports a certificate mismatch, verify the core’s identity before replacing the pin. After migrating older state, check the listener and token were carried into the new config. Check the running core version after binary updates.</p>
+        </section>
+      </div>
+    </div>
+  </main>
+  <footer class="wrap"><a class="brand" href="../../">Regina</a><div><a href="../">Documentation</a><a href="https://github.com/patcito/regina/releases/latest">Releases</a></div></footer>
+</body>
+</html>

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Install Regina and manage terminals across your machines.">
+  <title>Desktop guide · Regina</title>
+  <link rel="icon" href="../../media/regina.png">
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top wrap">
+    <a class="brand" href="../../"><img src="../../media/regina.png" alt="" width="34" height="34"> Regina</a>
+    <nav aria-label="Main"><a href="../">Docs</a><a href="../../#demo">Demos</a><a href="https://github.com/patcito/regina">GitHub ↗</a></nav>
+  </header>
+  <main class="wrap" id="main">
+    <div class="docs-title"><h1>Desktop guide</h1><p>Install Regina and manage terminals across your machines.</p></div>
+    <div class="docs-layout">
+      <nav class="docs-toc" aria-label="Documentation">
+        <a href="../">Quick start</a><a href="../desktop/" aria-current="page">Desktop guide</a><a href="../mobile/">Mobile guide</a><a href="../cli/">CLI and agent skills</a><a href="../network/">Tailscale and Headscale</a><a href="../#integrations">Integrations</a>
+      </nav>
+      <div class="docs-content">
+        <section id="install">
+          <h2>Install the desktop app and core</h2>
+          <p>Install the app on your desktop and Regina Core on each machine that will run terminals. To run terminals on your desktop, install both there. Start with the <a href="../#install">platform installers and packages</a>. Check the assets for your operating system and CPU in the <a href="https://github.com/patcito/regina/releases/latest">latest release</a>.</p>
+          <p>Open Regina and select <strong>This computer</strong> to work locally. The app can start a detected local core. If discovery fails, run <code>rgn server start</code> as your desktop user. The desktop uses a local socket or Windows named pipe for its own core. Local discovery uses your account’s settings and requires no QR pairing.</p>
+        </section>
+        <section id="workspace">
+          <h2>Work in spaces, tabs, and panes</h2>
+          <ol>
+            <li>Create a space on the machine that stores the project.</li>
+            <li>Open a terminal tab. Use the pane menu to split a tab so, for example, tests and a shell stay visible together.</li>
+            <li>Use the sidebar or the command palette to jump to a session. The palette and the keyboard shortcuts dialog show the available actions for your installed build.</li>
+          </ol>
+          <p>The <strong>Agents</strong> sidebar groups sessions into Blocked, Working, Done, and Idle when Regina recognizes an agent. Select an entry to open its terminal and see what it needs. Closing the window or detaching leaves the programs on the core running. Ending a terminal or a pane through a close action can stop its program, so read the confirmation when Regina shows one.</p>
+          <p>Use the terminal’s Find action to search its scrollback. Drag to select, and use the modifier shown in the app to open a recognized file path. Remote desktop file links can open the path over SFTP. <a href="https://github.com/patcito/regina/blob/main/docs/selection.md">Selection and clipboard behavior</a> · <a href="https://github.com/patcito/regina/blob/main/docs/file-links.md">File links</a></p>
+        </section>
+        <section id="remote">
+          <h2>Connect to another machine</h2>
+          <p>Install and start a core under the account that owns the remote terminals. In <strong>Settings → Machines</strong>, add the host using its SSH target. For a terminal-only setup, use the same local core with the CLI.</p>
+          <pre><code>rgn machine add --name buildbox user@buildbox
+        rgn machine ls --json</code></pre>
+          <p>When SSH credentials need an interactive login, run <code>rgn machine login --help</code> and log in using the configured target. For low-latency use across the internet, set up direct QUIC over a private tailnet. Desktop clients can also pair directly with a core. See the <a href="../network/">Tailscale and Headscale guide</a> for listeners, authentication and fallbacks.</p>
+        </section>
+        <section id="settings">
+          <h2>Settings, updates, and troubleshooting</h2>
+          <ul>
+            <li><strong>Appearance and input.</strong> Settings has themes, font, scrollback, cursor, local echo, and layout controls. Use the Desktop layout on a tablet when a keyboard and wider views fit your workflow.</li>
+            <li><strong>Status and alerts.</strong> Tune notification kinds and sounds in Settings. The badge or tray behavior depends on your platform. <a href="https://github.com/patcito/regina/blob/main/docs/agent-notify.md">Agent notifications</a></li>
+            <li><strong>Version mismatch.</strong> Check the app’s version in Settings and run <code>rgn server status</code> on the host. Update the app and core through their original package channel. A separately managed core service needs a restart to run the new binary.</li>
+            <li><strong>Sessions missing.</strong> Check the selected host, user account, and <code>rgn ls --all --json</code>. If this follows an upgrade from 0.1.39 or older, run <code>rgn migrate --auto --check</code> and review the <a href="https://github.com/patcito/regina#upgrading-from-0139-or-earlier-one-time">migration procedure</a>.</li>
+          </ul>
+          <p>For automation that changes the open window, use <code>regina-app --skill</code>. For programs running behind the window, use <a href="../cli/">the core CLI</a>.</p>
+        </section>
+      </div>
+    </div>
+  </main>
+  <footer class="wrap"><a class="brand" href="../../">Regina</a><div><a href="../">Documentation</a><a href="https://github.com/patcito/regina/releases/latest">Releases</a></div></footer>
+</body>
+</html>

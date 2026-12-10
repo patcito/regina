@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Run jobs, inspect terminals, and automate work with rgn.">
+  <title>CLI and agent skills · Regina</title>
+  <link rel="icon" href="../../media/regina.png">
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top wrap">
+    <a class="brand" href="../../"><img src="../../media/regina.png" alt="" width="34" height="34"> Regina</a>
+    <nav aria-label="Main"><a href="../">Docs</a><a href="../../#demo">Demos</a><a href="https://github.com/patcito/regina">GitHub ↗</a></nav>
+  </header>
+  <main class="wrap" id="main">
+    <div class="docs-title"><h1>CLI and agent skills</h1><p>Run jobs, inspect terminals, and automate work with rgn.</p></div>
+    <div class="docs-layout">
+      <nav class="docs-toc" aria-label="Documentation">
+        <a href="../">Quick start</a><a href="../desktop/">Desktop guide</a><a href="../mobile/">Mobile guide</a><a href="../cli/" aria-current="page">CLI and agent skills</a><a href="../network/">Tailscale and Headscale</a><a href="../#integrations">Integrations</a>
+      </nav>
+      <div class="docs-content">
+        <section id="start">
+          <h2>Find the right core and terminal</h2>
+          <p><code>rgn</code> is installed with Regina Core. Use <code>rgn --help</code> for the current command list, <code>rgn &lt;command&gt; --help</code> for flags, and <code>rgn --skill</code> for agent-oriented guidance. Address a terminal by name, by ID such as <code>t7</code>, or by machine-qualified ID such as <code>buildbox/t7</code>. Use the exact ID returned by the command when names could collide.</p>
+          <pre><code>rgn whoami --json
+        rgn server status --json
+        rgn machine ls --json
+        rgn ls --all --json</code></pre>
+        </section>
+        <section id="jobs">
+          <h2>Start, read, and wait</h2>
+          <pre><code>rgn run --name check-docs --bg -- python3 scripts/check-website.py
+        rgn read check-docs --lines 60
+        rgn wait check-docs --timeout 120 --exit-code</code></pre>
+          <p>Run a command in the foreground to get its output and exit status directly. With <code>--bg</code>, keep the returned address, inspect its output, and use <code>--exit-code</code> to propagate the program status. A wait timeout exits 124. Check the existing terminal before starting a replacement.</p>
+          <p>Use <code>rgn attach &lt;id&gt; --observe</code> for a read-only viewer. Use <code>rgn send &lt;id&gt; &quot;message&quot;</code> only when you intend to type into the target session. For an existing interactive shell, install the <code>rgn shell-integration</code> for bash, zsh or fish to report command completion.</p>
+          <pre><code>rgn run --in workspace --bg -- make test
+        rgn wait 't3#2' --timeout 120 --exit-code</code></pre>
+          <p>Replace <code>t3#2</code> with the returned run ID. For cleanup, <code>rgn interrupt</code> tells the running program to stop, <code>rgn kill</code> ends the terminal’s program, and <code>rgn rm</code> forgets a finished terminal.</p>
+        </section>
+        <section id="automation">
+          <h2>Automate a remote workflow</h2>
+          <p>Use <code>rgn exec --on buildbox -- pwd</code> for a short command that does not need a terminal. Use <code>rgn run --on buildbox --cwd /path/to/project --bg -- make test</code> to keep a long-running job in a terminal. For files and services, see <code>rgn file --help</code>, <code>rgn cp --help</code>, and <code>rgn forward --help</code>.</p>
+          <p>Use <code>--json</code> for structured output and <code>rgn schema</code> to discover supported API methods. Subscribe with <code>rgn events --label task=verification --json</code> after labeling the relevant terminal. Send only the events required by your integration. <a href="../#integrations">Telegram and event integrations</a></p>
+        </section>
+        <section id="skills">
+          <h2>Install the agent skills</h2>
+          <p>Download the <a href="../regina-setup/SKILL.md">Regina setup skill</a> and the <a href="../regina-operator/SKILL.md">Regina operator skill</a>. Each is a standalone <code>SKILL.md</code> file. For Codex, save them in the matching folders under its skills directory. Other agents can read the same Markdown as task instructions.</p>
+          <pre><code>skill_root="${CODEX_HOME:-$HOME/.codex}/skills"
+        install -d "$skill_root/regina-setup" "$skill_root/regina-operator"
+        curl -fL https://patcito.github.io/regina/docs/regina-setup/SKILL.md \
+          -o "$skill_root/regina-setup/SKILL.md"
+        curl -fL https://patcito.github.io/regina/docs/regina-operator/SKILL.md \
+          -o "$skill_root/regina-operator/SKILL.md"</code></pre>
+          <p>Read any existing file at these paths before replacing it. Start a new agent session and use <code>$regina-setup</code> or <code>$regina-operator</code>. The skills use the installed CLI’s <code>--skill</code> output for version-specific details. To script the desktop window, use <code>regina-app --skill</code> and inspect <code>regina-app commands</code>.</p>
+        </section>
+      </div>
+    </div>
+  </main>
+  <footer class="wrap"><a class="brand" href="../../">Regina</a><div><a href="../">Documentation</a><a href="https://github.com/patcito/regina/releases/latest">Releases</a></div></footer>
+</body>
+</html>
