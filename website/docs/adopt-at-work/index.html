@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Adopt Regina at work: fully open-source Apache-2.0, auditable from source, zero vendor cloud, and self-hostable with Headscale instead of Tailscale.">
+  <title>Adopt Regina at Work · Regina</title>
+  <link rel="icon" href="../../media/regina.png">
+  <link rel="stylesheet" href="../../style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top wrap">
+    <a class="brand" href="../../"><img src="../../media/regina.png" alt="" width="34" height="34"> Regina</a>
+    <nav aria-label="Main"><a href="../">Docs</a><a href="../../#demo">Demos</a><a href="https://github.com/patcito/regina">GitHub ↗</a></nav>
+  </header>
+  <main class="wrap" id="main">
+    <div class="docs-title">
+      <h1>Adopt Regina at Work</h1>
+      <p>No waitlist, no black-box binary, and no vendor cloud. Audit every line, self-host your network with Headscale, and keep every terminal inside your own perimeter.</p>
+    </div>
+    <div class="docs-layout">
+      <nav class="docs-toc" aria-label="Documentation">
+        <a href="../">Quick start</a>
+        <a href="../desktop/">Desktop guide</a>
+        <a href="../mobile/">Mobile guide</a>
+        <a href="../cli/">CLI and agent skills</a>
+        <a href="../network/">Tailscale and Headscale</a>
+        <a href="../adopt-at-work/" aria-current="page">Adopt at work</a>
+        <a href="../#integrations">Integrations</a>
+      </nav>
+      <div class="docs-content">
+        <section id="contrarian">
+          <h2>Verify the code instead of trusting a vendor</h2>
+          <p>A terminal multiplexer is a high-privilege tool. It holds live shells, environment variables, source trees, and coding agents. Most commercial tools respond to that risk by putting your team on an enterprise waitlist, drafting a closed EULA, and asking InfoSec to trust a proprietary binary until a future audit lands.</p>
+          <p>Regina takes the opposite approach. There is no Regina cloud, no hosted relay, no user account database, and no closed source. Everything that touches your machines is open under the <a href="https://github.com/patcito/regina/blob/main/LICENSE">Apache-2.0 license</a> and runs strictly between your devices and your own servers.</p>
+          <div class="docs-callout">
+            <p><strong>No procurement bottleneck required.</strong></p>
+            <p>You do not need to register a work email, sign a custom EULA, or wait for a vendor SOC 2 report to evaluate Regina. Your security team can read the full repository on <a href="https://github.com/patcito/regina">GitHub</a>, verify release checksums, or build every binary from source today.</p>
+          </div>
+        </section>
+
+        <section id="open-and-auditable">
+          <h2>Fully open source and auditable</h2>
+          <p>Every component in the stack — <code>regina-core</code>, the <code>rgn</code> CLI, the shared wire protocol, and the desktop and mobile apps — lives in one public repository at <a href="https://github.com/patcito/regina">github.com/patcito/regina</a>.</p>
+          <ul>
+            <li><strong>Permissive license:</strong> <a href="https://github.com/patcito/regina/blob/main/LICENSE">Apache-2.0</a> with clear patent grants and no proprietary EULA negotiations.</li>
+            <li><strong>Inspectable architecture:</strong> Review the core transport, framing, and state model in <a href="https://github.com/patcito/regina/blob/main/docs/rewrite/ARCH.md">ARCH.md</a> and <a href="https://github.com/patcito/regina/blob/main/docs/rewrite/COMPAT.md">COMPAT.md</a>.</li>
+            <li><strong>Verifiable releases or source builds:</strong> Check downloaded binaries against <code>SHA256SUMS.txt</code> on <a href="https://github.com/patcito/regina/releases/latest">GitHub Releases</a>, build from source on Linux, macOS, Windows, or Arch AUR (<code>regina-core</code> / <code>regina-app</code>), or compile and sign iOS builds internally with the <a href="../regina-ios-install/SKILL.md">iOS install skill</a>.</li>
+          </ul>
+        </section>
+
+        <section id="drop-tailscale">
+          <h2>Replace Tailscale SaaS with self-hosted Headscale (or skip it altogether)</h2>
+          <p>Many teams love WireGuard mesh networking for remote terminals but cannot send device metadata or control-plane traffic to a third-party SaaS. Regina never locks you into Tailscale’s hosted control plane — and does not require Tailscale at all.</p>
+          <ul>
+            <li><strong>Self-hosted Headscale:</strong> <a href="../network/#headscale">Headscale</a> replaces Tailscale’s hosted control plane and SaaS account with infrastructure your team runs. Standard Tailscale clients enroll directly against your Headscale server behind your own HTTPS reverse proxy, with optional self-hosted DERP relays and MagicDNS so your organization owns the entire control plane and data plane. See our <a href="../network/#deployment">tested Headscale deployment</a> for the exact topology we run across Linux VMs, laptops, and phones.</li>
+            <li><strong>Zero Tailscale — plain corporate LAN, WireGuard VPN, or OpenSSH:</strong> Bind <code>regina-core</code> to any internal interface reachable over your existing corporate VPN, raw WireGuard mesh, or private LAN — or connect desktop and CLI clients strictly over existing OpenSSH with <code>rgn machine add</code>.</li>
+            <li><strong>Agent-assisted rollout:</strong> Point your coding agent at the <a href="../regina-setup/SKILL.md">Regina setup skill</a> (<code>SKILL.md</code>) and <a href="../network/#headscale">Headscale documentation</a> to walk through private listener binding, <code>rgn pair --dry-run</code> verification, and host firewall scoping step by step. For day-two operations, pair it with the <a href="../regina-operator/SKILL.md">Regina operator skill</a> or install all skills from the <a href="../cli/#skills">CLI and agent skills guide</a>.</li>
+          </ul>
+          <pre><code># Enroll a host against your own Headscale controller
+sudo tailscale up --login-server=https://headscale.example.com
+
+# Preview listener binding before changing config.toml
+rgn pair --dry-run</code></pre>
+        </section>
+
+        <section id="architecture">
+          <h2>Security architecture shipped today</h2>
+          <p>Regina does not defer transport authentication or data isolation to a future roadmap. Every control below is built into the current release.</p>
+          <div class="docs-grid">
+            <article class="docs-card">
+              <h3>Pinned Ed25519 + token auth</h3>
+              <p>Direct QUIC (<code>quinn</code> + <code>rustls</code>, TLS 1.3, ALPN <code>regina/1</code>) and optional pinned-TLS TCP verify both a pinned self-signed Ed25519 certificate fingerprint and a constant-time <code>quic_auth_token</code>. Regina never relies on network identity alone.</p>
+            </article>
+            <article class="docs-card">
+              <h3>Zero telemetry, zero cloud</h3>
+              <p>No Regina accounts, no hosted relays, no analytics, and no push notification servers operated by the project. Read the full <a href="../../privacy/">privacy policy</a>.</p>
+            </article>
+            <article class="docs-card">
+              <h3>PTYs stay in your perimeter</h3>
+              <p>Shells, scrollback, files, and coding agents live inside <code>regina-core</code> on your own host under the account that owns them. Terminal content travels directly between your paired device and your server.</p>
+            </article>
+            <article class="docs-card">
+              <h3>Minimal, explicit egress</h3>
+              <p>Bind the listener to a single private address (default UDP 4433, optional TCP 4433) and restrict it in your host firewall. The only external call is an optional GitHub release check carrying no personal data.</p>
+            </article>
+          </div>
+        </section>
+
+        <section id="readiness">
+          <h2>Security &amp; IT readiness</h2>
+          <p>A direct summary of what your IT and InfoSec teams get out of the box with Regina.</p>
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead>
+                <tr>
+                  <th>Control</th>
+                  <th>How Regina handles it</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Source auditability</td>
+                  <td>Full source code for core, CLI, desktop, and mobile published under <a href="https://github.com/patcito/regina/blob/main/LICENSE">Apache-2.0</a>.</td>
+                  <td><span class="docs-badge">Open source</span></td>
+                </tr>
+                <tr>
+                  <td>Authentication</td>
+                  <td>Built-in pinned Ed25519 certificate verification plus constant-time shared <code>quic_auth_token</code> on every direct QUIC and TLS-TCP connection.</td>
+                  <td><span class="docs-badge">Shipped</span></td>
+                </tr>
+                <tr>
+                  <td>Zero-Tailscale option</td>
+                  <td>Works on <a href="../network/#headscale">self-hosted Headscale</a>, corporate VPN/LAN, or plain OpenSSH — no Tailscale SaaS required.</td>
+                  <td><span class="docs-badge">Shipped</span></td>
+                </tr>
+                <tr>
+                  <td>Network egress</td>
+                  <td>Private listener port only (e.g. UDP/TCP 4433 bound to your private IP) plus optional GitHub release check. Zero telemetry or relay endpoints.</td>
+                  <td><span class="docs-badge">Documented</span></td>
+                </tr>
+                <tr>
+                  <td>Credential storage</td>
+                  <td>Core config stored locally at <code>~/.config/regina-core/config.toml</code> (mode <code>0600</code>); pairing keys stay on the paired device and are deleted on uninstall.</td>
+                  <td><span class="docs-badge">Local only</span></td>
+                </tr>
+                <tr>
+                  <td>Release verification</td>
+                  <td><code>SHA256SUMS.txt</code> published with every <a href="https://github.com/patcito/regina/releases/latest">GitHub Release</a>, plus full build-from-source paths.</td>
+                  <td><span class="docs-badge">Shipped</span></td>
+                </tr>
+                <tr>
+                  <td>Privacy policy</td>
+                  <td>Plain-language <a href="../../privacy/">privacy policy</a> documenting zero collection and disclosing Android on-device ML Kit QR scanning.</td>
+                  <td><span class="docs-badge">Published</span></td>
+                </tr>
+                <tr>
+                  <td>Integrations</td>
+                  <td>Optional bridges (such as Telegram) are off by default, scoped per tab, support redaction patterns, and keep input disabled unless senders are explicitly allowlisted.</td>
+                  <td><span class="docs-badge">Opt-in</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="checklist">
+          <h2>Quick-approval checklist for IT &amp; InfoSec</h2>
+          <p>Hand this five-step verification flow to your security reviewer:</p>
+          <ol>
+            <li><strong>Inspect the source and license:</strong> Review <a href="https://github.com/patcito/regina">github.com/patcito/regina</a> (<a href="https://github.com/patcito/regina/blob/main/LICENSE">Apache-2.0</a>) and the <a href="../../privacy/">privacy policy</a>.</li>
+            <li><strong>Verify binaries or build from source:</strong> Validate release downloads against <code>SHA256SUMS.txt</code> from <a href="https://github.com/patcito/regina/releases/latest">GitHub Releases</a>, or compile <code>regina-core</code> and the app directly from your audited commit.</li>
+            <li><strong>Choose your private transport:</strong> Deploy over <a href="../network/#headscale">self-hosted Headscale</a>, Tailscale, your corporate VPN/LAN, or OpenSSH. If corporate firewalls block UDP, enable the pinned-TLS TCP listener (<code>tcp_listen</code>).</li>
+            <li><strong>Scope the listener and firewall:</strong> Bind <code>quic_listen</code> to the host’s private address only, protect <code>config.toml</code> with mode <code>0600</code>, and restrict UDP/TCP 4433 to approved client IPs or interfaces (for example with <code>nftables</code>).</li>
+            <li><strong>Verify live sockets and pairing:</strong> Inspect the proposed bind with <code>rgn pair --dry-run</code>, confirm bound ports with <code>ss -lun</code> / <code>ss -ltn</code>, and check advertised addresses with <code>rgn server status --json</code>.</li>
+          </ol>
+          <pre><code># Confirm only the private interface is bound and inspect core status
+ss -lun | grep 4433
+rgn server status --json</code></pre>
+        </section>
+
+        <section id="faq">
+          <h2>Security &amp; IT FAQ</h2>
+          <h3>Does Regina have a SOC 2 report?</h3>
+          <p>No — and by design, you do not need one for a vendor cloud that does not exist. SOC 2 audits how a SaaS vendor protects customer data on the vendor’s servers. Regina operates no cloud servers, no relay infrastructure, and no customer database. Your terminals and credentials stay entirely on your own infrastructure, governed by your own controls.</p>
+
+          <h3>Can we use Regina without Tailscale?</h3>
+          <p>Yes. Tailscale is optional. You can run Regina over a <a href="../network/#headscale">self-hosted Headscale</a> control plane, over your existing corporate VPN or private LAN, or purely over OpenSSH from the desktop app and <code>rgn</code> CLI. See the <a href="../network/">Tailscale and Headscale guide</a> and the <a href="../regina-setup/SKILL.md">setup agent skill</a>.</p>
+
+          <h3>Does Regina trust callers based only on Tailscale or network identity?</h3>
+          <p>No. Every direct QUIC or TLS-TCP connection requires both the core’s pinned Ed25519 certificate fingerprint and a constant-time match on <code>quic_auth_token</code>. If a pairing QR or link is ever exposed, rotate <code>quic_auth_token</code> in <code>config.toml</code> and restart <code>regina-core</code> to invalidate all previously paired devices.</p>
+
+          <h3>What happens if a developer leaves or loses a phone?</h3>
+          <p>Removing a host from one phone does not rotate the server’s shared token. To revoke access immediately, generate a new 32-byte secret (<code>openssl rand -hex 32</code>), update <code>quic_auth_token</code> on the core host, restart <code>regina-core</code>, and revoke the device in your Headscale/Tailscale or VPN policy.</p>
+
+          <h3>Are there any third-party SDKs or external calls?</h3>
+          <p>On desktop and server, the only optional external request is checking GitHub Releases for newer versions. On Android, scanning a pairing QR code uses Google ML Kit on-device (disclosed in the <a href="../../privacy/#camera">privacy policy</a>); you can also paste or open a pairing link directly without using the camera. There are no analytics SDKs, ad networks, or push relay services.</p>
+
+          <h3>Where do we report a security issue or ask a deployment question?</h3>
+          <p>Open an issue or review existing discussions on <a href="https://github.com/patcito/regina/issues">GitHub</a>, or start with the <a href="../regina-setup/SKILL.md">Regina setup skill</a> and <a href="../network/">network documentation</a>.</p>
+        </section>
+      </div>
+    </div>
+  </main>
+  <footer class="wrap"><a class="brand" href="../../">Regina</a><div><a href="../">Documentation</a><a href="../../privacy/">Privacy</a><a href="https://github.com/patcito/regina/releases/latest">Releases</a></div></footer>
+</body>
+</html>
