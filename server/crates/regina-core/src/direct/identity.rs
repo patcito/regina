@@ -141,27 +141,37 @@ impl Keys {
     }
 }
 
-/// Whether config.toml may grant named keys: owned by us, not writable by
-/// group or others. Returns the reason to log when not.
+/// Whether config.toml may grant named keys: owned by the running uid or root,
+/// and not writable by group or others. Returns the reason to log when not.
 pub fn config_trusted(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let Ok(md) = std::fs::metadata(path) else { return Ok(()) };
         let uid = unsafe { libc::getuid() };
-        if md.uid() != uid {
-            return Err(format!("ignoring quic_clients: config.toml is owned by uid {}", md.uid()));
-        }
-        if md.mode() & 0o022 != 0 {
-            return Err(format!("ignoring quic_clients: config.toml is writable by others (mode {:o})", md.mode() & 0o777));
-        }
-        Ok(())
+        is_trusted_owner_and_mode(md.uid(), uid, md.mode())
     }
     #[cfg(not(unix))]
     {
         let _ = path;
         Ok(())
     }
+}
+
+#[cfg(any(unix, test))]
+fn is_trusted_owner_and_mode(file_uid: u32, running_uid: u32, mode: u32) -> Result<(), String> {
+    if file_uid != running_uid && file_uid != 0 {
+        return Err(format!(
+            "ignoring quic_clients: config.toml is owned by uid {file_uid} (expected uid {running_uid} or root)"
+        ));
+    }
+    if mode & 0o022 != 0 {
+        return Err(format!(
+            "ignoring quic_clients: config.toml is group/world-writable (mode {:04o})",
+            mode & 0o777
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -239,6 +249,55 @@ mod tests {
         // A missing or empty file is still created anew.
         std::fs::write(&cert, b"").unwrap();
         assert_ne!(load_or_create(&dir).unwrap().pin(), a.pin());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_trusted_owner_and_mode_rules() {
+        // Owned by running uid with safe modes.
+        assert_eq!(is_trusted_owner_and_mode(1000, 1000, 0o100600), Ok(()));
+        assert_eq!(is_trusted_owner_and_mode(1000, 1000, 0o100640), Ok(()));
+        assert_eq!(is_trusted_owner_and_mode(1000, 1000, 0o100644), Ok(()));
+
+        // Owned by root (uid 0) with non-group/world-writable mode (e.g. root:reviewer 0640).
+        assert_eq!(is_trusted_owner_and_mode(0, 1000, 0o100640), Ok(()));
+        assert_eq!(is_trusted_owner_and_mode(0, 1000, 0o100600), Ok(()));
+        assert_eq!(is_trusted_owner_and_mode(0, 1000, 0o100644), Ok(()));
+
+        // Owned by root but group-writable or world-writable: rejected.
+        for bad_mode in [0o100660, 0o100664, 0o100666, 0o100602] {
+            let err = is_trusted_owner_and_mode(0, 1000, bad_mode).unwrap_err();
+            assert!(err.contains("ignoring quic_clients"), "{err}");
+            assert!(err.contains("writable"), "{err}");
+        }
+
+        // Owned by running uid but group/world-writable: rejected.
+        for bad_mode in [0o100660, 0o100602] {
+            let err = is_trusted_owner_and_mode(1000, 1000, bad_mode).unwrap_err();
+            assert!(err.contains("ignoring quic_clients"), "{err}");
+            assert!(err.contains("writable"), "{err}");
+        }
+
+        // Owned by a different non-root uid: rejected even with 0600/0640.
+        let err = is_trusted_owner_and_mode(1001, 1000, 0o100640).unwrap_err();
+        assert!(err.contains("ignoring quic_clients"), "{err}");
+        assert!(err.contains("uid 1001"), "{err}");
+        assert!(err.contains("uid 1000 or root"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_trusted_checks_file_permissions_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rgn-cfg-trust-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, b"").unwrap();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(config_trusted(&cfg), Ok(()));
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let err = config_trusted(&cfg).unwrap_err();
+        assert!(err.contains("0660"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
