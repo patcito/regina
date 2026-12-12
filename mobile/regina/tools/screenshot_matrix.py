@@ -307,9 +307,21 @@ def render_summary_markdown(
     return "\n".join(lines)
 
 
+def _bash_exe() -> str:
+    if os.name == "nt":
+        for candidate in (
+            os.environ.get("BASH_EXE", ""),
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+        ):
+            if candidate and os.path.isfile(candidate):
+                return candidate
+    return "bash"
+
+
 def list_screens(script: Path, layout: str, suite: str) -> list[str]:
     proc = subprocess.run(
-        ["bash", str(script), "--list-screens", "--layout", layout, "--suite", suite],
+        [_bash_exe(), script.as_posix(), "--list-screens", "--layout", layout, "--suite", suite],
         check=True,
         capture_output=True,
         text=True,
@@ -331,8 +343,8 @@ def run_profile(script: Path, profile: Profile, suite: str, out_dir: Path, host:
     env["REGINA_APP_HOME"] = str(profile_dir / ".app-home")
 
     cmd = [
-        "bash",
-        str(script),
+        _bash_exe(),
+        script.as_posix(),
         "--host",
         host,
         "--width",
@@ -346,7 +358,7 @@ def run_profile(script: Path, profile: Profile, suite: str, out_dir: Path, host:
         "--suite",
         suite,
         "--out",
-        str(profile_dir),
+        profile_dir.as_posix(),
     ]
     if profile.scale > 1:
         cmd.extend(["--scale", str(profile.scale)])

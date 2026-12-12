@@ -331,7 +331,7 @@ jobs:
         run: |
           set -euo pipefail
           cd mobile/regina
-          bun --no-env-file exact.mjs macos
+          bun --no-env-file exact.mjs mac
 
       - name: Save Exact macOS build cache
         uses: actions/cache/save@v4
