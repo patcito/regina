@@ -1,0 +1,166 @@
+# Automatically cuts a new patch release whenever a change is merged to main.
+#
+# What it does:
+#   1. Serializes rapid merges via concurrency (cancel-in-progress: false).
+#   2. Skips release-bump commits, [skip release] commits, bot pushes, and
+#      commits already tagged with vX.Y.Z (so queued runs after a batch of
+#      back-to-back merges do not cut empty releases).
+#   3. Computes the next patch version from server/Cargo.toml and existing
+#      vX.Y.Z tags via scripts/next-release-version.sh.
+#   4. Runs scripts/bump-version.sh, commits "chore(release): bump version to
+#      X.Y.Z [skip ci]", tags vX.Y.Z, and pushes main + tag atomically.
+#   5. Dispatches release.yml via workflow_dispatch (tags pushed with the
+#      default GITHUB_TOKEN do not trigger on: push: tags workflows), which
+#      builds Linux/Windows-core/Arch packages, publishes the GitHub Release
+#      and all 4 AUR packages, and dispatches desktop-builds.yml for macOS
+#      and Windows.
+name: auto-release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'website/**'
+      - '**/*.md'
+      - '.github/workflows/website.yml'
+      - 'scripts/check-website.py'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Compute and print the next version without pushing or dispatching release.yml'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: regina-auto-release
+  cancel-in-progress: false
+
+jobs:
+  cut-release:
+    name: bump version, tag & dispatch release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'push' &&
+        github.ref == 'refs/heads/main' &&
+        github.actor != 'github-actions[bot]' &&
+        !startsWith(github.event.head_commit.message, 'chore(release):') &&
+        !contains(github.event.head_commit.message, '[skip release]') &&
+        !contains(github.event.head_commit.message, '[release skip]')
+      )
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DRY_RUN: ${{ inputs.dry_run == true && '1' || '0' }}
+      EVENT_NAME: ${{ github.event_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Bump version, tag, and push atomically
+        id: release
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          pushed=0
+          tag=""
+          for attempt in 1 2 3; do
+            git fetch --prune --tags origin main
+            git checkout -B main origin/main
+
+            head_sha="$(git rev-parse HEAD)"
+            head_msg="$(git log -1 --format=%B HEAD)"
+            head_subject="$(git log -1 --format=%s HEAD)"
+
+            # Skip if origin/main HEAD is already released or opted out.
+            # (Covers queued runs when multiple PRs merge back-to-back.)
+            if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+              existing_tag="$(git tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' | head -n 1 || true)"
+              if [ -n "$existing_tag" ]; then
+                echo "HEAD ${head_sha} is already tagged (${existing_tag}); skipping."
+                echo "released=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              case "$head_subject" in
+                "chore(release):"*)
+                  echo "HEAD ${head_sha} is already a release commit (${head_subject}); skipping."
+                  echo "released=false" >> "$GITHUB_OUTPUT"
+                  exit 0
+                  ;;
+              esac
+              if printf '%s' "$head_msg" | grep -Eq '\[(skip release|release skip)\]'; then
+                echo "HEAD ${head_sha} requested release skip; skipping."
+                echo "released=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+
+            next_ver="$(scripts/next-release-version.sh)"
+            tag="v${next_ver}"
+            echo "Attempt ${attempt}: next release version is ${next_ver} (tag ${tag}) on top of ${head_sha}"
+
+            if [ "$DRY_RUN" = "1" ]; then
+              echo "dry_run=true: would bump to ${next_ver}, tag ${tag}, and dispatch release.yml"
+              echo "released=false" >> "$GITHUB_OUTPUT"
+              echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            scripts/bump-version.sh "$next_ver"
+            git add server/Cargo.toml server/Cargo.lock \
+              packaging/arch/regina-core/PKGBUILD \
+              packaging/arch/regina-app/PKGBUILD
+
+            if git diff --cached --quiet; then
+              echo "error: scripts/bump-version.sh ${next_ver} produced no changes" >&2
+              exit 1
+            fi
+
+            git commit -m "chore(release): bump version to ${next_ver} [skip ci]"
+            git tag -a "$tag" -m "Release ${tag}" HEAD
+
+            if git push --atomic origin main "refs/tags/${tag}"; then
+              pushed=1
+              break
+            fi
+
+            echo "Atomic push failed on attempt ${attempt} (concurrent push to main?); retrying..." >&2
+            git tag -d "$tag" || true
+            sleep 2
+          done
+
+          if [ "$pushed" != "1" ]; then
+            echo "error: failed to push release commit and tag after 3 attempts" >&2
+            exit 1
+          fi
+
+          echo "released=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch release workflow
+        if: steps.release.outputs.released == 'true'
+        run: |
+          set -euo pipefail
+          tag="${{ steps.release.outputs.tag }}"
+          echo "Dispatching release.yml for ${tag} (commit ${{ steps.release.outputs.sha }})"
+          gh workflow run release.yml \
+            --ref main \
+            -f tag="$tag" \
+            -f build_linux=true \
+            -f publish_aur=true \
+            -f desktop=true
