@@ -134,10 +134,11 @@ fn search_filter_collapse_and_host_choice() {
     assert_eq!(home.hosts[0].workspaces[0].count, 4);
     let searching = HomeQuery { query: "codex".into(), ..folded };
     assert!(!app.home(&searching).hosts[0].workspaces[0].collapsed);
-    // The chosen host comes first; a gone one falls back to the first.
-    let air_first = app.home(&HomeQuery { active: "demoair".into(), ..Default::default() });
-    assert_eq!(air_first.hosts[0].name, "MacBook Air");
-    assert_eq!(air_first.active_name, "MacBook Air");
+    // Choosing an active host marks it active without reordering the host list; a gone one falls back to the first.
+    let air_active = app.home(&HomeQuery { active: "demoair".into(), ..Default::default() });
+    assert_eq!(air_active.hosts[0].name, "Studio");
+    assert!(air_active.hosts.iter().any(|h| h.id == "demoair" && h.active));
+    assert_eq!(air_active.active_name, "MacBook Air");
     assert_eq!(app.home(&HomeQuery { active: "gone".into(), ..Default::default() }).active_host, "demostudio");
 }
 
