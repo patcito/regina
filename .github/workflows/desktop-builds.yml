@@ -34,6 +34,16 @@ on:
         required: false
         default: ''
         type: string
+      build_macos:
+        description: 'Build and test macOS core and Regina.app'
+        required: false
+        default: true
+        type: boolean
+      build_windows:
+        description: 'Build and test Windows core, app, and installer'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -56,7 +66,7 @@ defaults:
 jobs:
   macos:
     name: macOS core and app
-    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.build_macos)
     # Xcode 27 (Swift 6.4): the Exact pin's Swift host needs Swift 6.4 or later,
     # and macos-latest's default Xcode 26.6 has 6.3.
     runs-on: xcode-27
@@ -180,7 +190,7 @@ jobs:
     # The release's own Windows core (cross-built on vm-ft) when it has one,
     # else the same cross-build here on Linux (scripts/windows/build.sh).
     name: Windows core (cross-built)
-    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.build_windows)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -225,7 +235,7 @@ jobs:
 
   windows-app:
     name: Windows app
-    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.build_windows)
     # Visual Studio 2022 (MSVC 14.4x): windows-latest's Visual Studio 18 STL
     # refuses Zig 0.16's Clang 21, which builds libghostty-vt (build-app.sh).
     runs-on: windows-2022
@@ -289,7 +299,7 @@ jobs:
     # the installed app opening and starting the core.
     name: Windows smoke tests and app installer
     needs: [windows-core, windows-app]
-    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.build_windows)
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -363,21 +373,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: '{macos-core,macos-app,windows-app}'
+          pattern: '{macos-core,macos-app,windows-core,windows-app}'
           path: assets
           merge-multiple: true
       - name: Attach the desktop assets and refresh the installers
         run: |
           set -euo pipefail
           shopt -s nullglob
-          new=(assets/regina-core-macos-*.tar.gz assets/regina-app-*.zip assets/regina-app-*-setup.exe)
+          new=(assets/regina-core-macos-*.tar.gz assets/regina-core-windows-*.zip assets/regina-core-windows-*-setup.exe assets/regina-app-*.zip assets/regina-app-*-setup.exe)
           [ "${#new[@]}" -gt 0 ] || { echo "nothing passed its tests: nothing to attach" >&2; exit 1; }
           printf 'attaching %s\n' "${new[@]}"
-          # The installers describe every core archive of the release.
-          for f in regina-core-linux-x86_64.tar.gz regina-core-windows-x86_64.zip regina-core-windows-x86_64-setup.exe; do
-            gh release download "$TAG" --pattern "$f" --dir assets --clobber
+          # Pull any existing core archives already on this release so the
+          # regenerated installers cover all cores present in the release.
+          for f in regina-core-linux-x86_64.tar.gz regina-core-windows-x86_64.zip regina-core-windows-x86_64-setup.exe regina-core-macos-aarch64.tar.gz regina-core-macos-x86_64.tar.gz; do
+            [ -f "assets/$f" ] || gh release download "$TAG" --pattern "$f" --dir assets --clobber 2>/dev/null || true
           done
           scripts/release-installers.sh "$TAG" assets
           gh release upload "$TAG" "${new[@]}" assets/install.sh assets/install.ps1 assets/regina-core.json --clobber
       - name: Checksums and notes (release.yml, without Linux rebuild, AUR or another desktop run)
-        run: gh workflow run release.yml --ref main -f tag="$TAG" -f build_linux=false -f publish_aur=false -f desktop=false
+        run: gh workflow run release.yml --ref main -f tag="$TAG" -f build_linux=false -f publish_aur=false -f build_macos=false -f build_windows=false -f desktop=false
