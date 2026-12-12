@@ -43,6 +43,15 @@ class ScreenshotMatrixTests(unittest.TestCase):
         }
         self.assertTrue(required.issubset(entries))
 
+        macos_entries = {(p.width, p.height, p.layout, p.scale) for p in sm.MACOS_MATRIX}
+        self.assertIn((1280, 800, "desktop", 1), macos_entries)
+        self.assertIn((1280, 800, "desktop", 2), macos_entries)
+        self.assertIn((1920, 1080, "desktop", 1), macos_entries)
+
+        win_entries = {(p.width, p.height, p.layout, p.scale) for p in sm.WINDOWS_MATRIX}
+        self.assertIn((1280, 800, "desktop", 1), win_entries)
+        self.assertIn((1920, 1080, "desktop", 1), win_entries)
+
     def test_validate_png_rejects_missing_corrupt_and_blank_images(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

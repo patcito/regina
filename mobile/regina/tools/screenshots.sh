@@ -18,6 +18,8 @@ LAYOUT=""
 THEME="both"
 OUT=".exact/shots"
 SUITE="full"
+HOST="linux"
+SCALE=""
 LIST_SCREENS=0
 PARAM_MODE=0
 
@@ -35,6 +37,8 @@ while [ "$#" -gt 0 ]; do
     --theme)  THEME="$2"; PARAM_MODE=1; shift 2 ;;
     --out)    OUT="$2"; PARAM_MODE=1; shift 2 ;;
     --suite)  SUITE="$2"; PARAM_MODE=1; shift 2 ;;
+    --host)   HOST="$2"; PARAM_MODE=1; shift 2 ;;
+    --scale)  SCALE="$2"; PARAM_MODE=1; shift 2 ;;
     --list-screens) LIST_SCREENS=1; PARAM_MODE=1; shift ;;
     -h|--help)
       sed -n '2,12p' "$0"
@@ -55,6 +59,11 @@ esac
 case "$SUITE" in
   core|full) ;;
   *) echo "screenshots.sh: --suite must be core or full (got: $SUITE)" >&2; exit 2 ;;
+esac
+
+case "$HOST" in
+  linux|macos|windows) ;;
+  *) echo "screenshots.sh: --host must be linux, macos, or windows (got: $HOST)" >&2; exit 2 ;;
 esac
 
 if [ "$PARAM_MODE" = 1 ]; then
@@ -118,9 +127,11 @@ capture_schemes() {
 drive() {
   local name="$1"; shift
   local size="${WIDTH:-390}x${HEIGHT:-844}"
+  local -a scale_args=()
+  if [ -n "$SCALE" ]; then scale_args=(--scale "$SCALE"); fi
   local -a tail=()
   while IFS= read -r -d '' item; do tail+=("$item"); done < <(capture_schemes "$name")
-  bun --no-env-file exact.mjs agent linux --reset-storage --size "$size" --epoch 2027-01-15T10:00:00Z \
+  bun --no-env-file exact.mjs agent "$HOST" --reset-storage --size "$size" "${scale_args[@]}" --epoch 2027-01-15T10:00:00Z \
     "clock +1000" "tap empty-demo" "clock +1000" "clock data" "clock +1000" "clock data" \
     "tap open-settings" "clock settle" "tap settings-interface" "clock settle" "tap layout-phone" "back" "clock settle" \
     "$@" "clock settle" "clock data" \
@@ -134,9 +145,11 @@ drive_desktop() {
   if [ -n "$WIDTH" ] && [ -n "$HEIGHT" ]; then
     size="${WIDTH}x${HEIGHT}"
   fi
+  local -a scale_args=()
+  if [ -n "$SCALE" ]; then scale_args=(--scale "$SCALE"); fi
   local -a tail=()
   while IFS= read -r -d '' item; do tail+=("$item"); done < <(capture_schemes "$name")
-  bun --no-env-file exact.mjs agent linux --reset-storage --size "$size" --epoch 2027-01-15T10:00:00Z \
+  bun --no-env-file exact.mjs agent "$HOST" --reset-storage --size "$size" "${scale_args[@]}" --epoch 2027-01-15T10:00:00Z \
     "clock +1000" "tap empty-demo" "clock +1000" "clock data" "clock +1000" "clock data" \
     "$@" "clock settle" "clock data" \
     "${tail[@]}" >/dev/null
@@ -158,7 +171,7 @@ run_desktop_core() {
   drive_desktop spaces "$sz" "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data"
   drive_desktop panes-2 "$sz" "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+Shift+O" "clock settle" "clock +1000" "clock data" "clock +1000" "clock data"
   drive_desktop palette "$sz" "type app key Control+Shift+P" "clock settle" "clock data"
-  drive_desktop goto "$sz" "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "type terminal-input key Control+k" "clock settle" "clock data" "clock +1000" "clock data"
+  drive_desktop goto "$sz" "tap space-demostudio~storefront" "clock settle" "clock +1000" "clock data" "tap tab-search" "clock settle" "clock data" "clock +1000" "clock data"
   drive_desktop settings-layout "$sz" "tap open-settings" "clock settle" "tap settings-interface" "clock settle" "clock +1000" "clock data"
 }
 

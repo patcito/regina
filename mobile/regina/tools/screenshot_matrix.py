@@ -33,6 +33,7 @@ class Profile:
     width: int
     height: int
     layout: str  # "phone" | "desktop"
+    scale: int = 1
 
     @property
     def size(self) -> str:
@@ -55,6 +56,23 @@ MATRIX: tuple[Profile, ...] = (
     Profile("desktop-1280x800-desktop", "Desktop 1280x800", 1280, 800, "desktop"),
     Profile("desktop-1920x1080-desktop", "Desktop 1920x1080", 1920, 1080, "desktop"),
 )
+
+MACOS_MATRIX: tuple[Profile, ...] = (
+    Profile("macos-1280x800-1x", "macOS 1280x800", 1280, 800, "desktop", scale=1),
+    Profile("macos-1280x800-2x", "macOS 1280x800 (Retina 2x)", 1280, 800, "desktop", scale=2),
+    Profile("macos-1920x1080-1x", "macOS 1920x1080", 1920, 1080, "desktop", scale=1),
+)
+
+WINDOWS_MATRIX: tuple[Profile, ...] = (
+    Profile("windows-1280x800", "Windows 1280x800", 1280, 800, "desktop", scale=1),
+    Profile("windows-1920x1080", "Windows 1920x1080", 1920, 1080, "desktop", scale=1),
+)
+
+HOST_MATRICES: dict[str, tuple[Profile, ...]] = {
+    "linux": MATRIX,
+    "macos": MACOS_MATRIX,
+    "windows": WINDOWS_MATRIX,
+}
 
 
 @dataclasses.dataclass
@@ -291,7 +309,7 @@ def render_summary_markdown(
 
 def list_screens(script: Path, layout: str, suite: str) -> list[str]:
     proc = subprocess.run(
-        [str(script), "--list-screens", "--layout", layout, "--suite", suite],
+        ["bash", str(script), "--list-screens", "--layout", layout, "--suite", suite],
         check=True,
         capture_output=True,
         text=True,
@@ -299,7 +317,7 @@ def list_screens(script: Path, layout: str, suite: str) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def run_profile(script: Path, profile: Profile, suite: str, out_dir: Path) -> ProfileResult:
+def run_profile(script: Path, profile: Profile, suite: str, out_dir: Path, host: str = "linux") -> ProfileResult:
     screens = list_screens(script, profile.layout, suite)
     profile_dir = out_dir / profile.id
     profile_dir.mkdir(parents=True, exist_ok=True)
@@ -312,23 +330,30 @@ def run_profile(script: Path, profile: Profile, suite: str, out_dir: Path) -> Pr
     env.setdefault("EXACT_FEEDBACK", "0")
     env["REGINA_APP_HOME"] = str(profile_dir / ".app-home")
 
+    cmd = [
+        "bash",
+        str(script),
+        "--host",
+        host,
+        "--width",
+        str(profile.width),
+        "--height",
+        str(profile.height),
+        "--layout",
+        profile.layout,
+        "--theme",
+        "both",
+        "--suite",
+        suite,
+        "--out",
+        str(profile_dir),
+    ]
+    if profile.scale > 1:
+        cmd.extend(["--scale", str(profile.scale)])
+
     start = time.monotonic()
     proc = subprocess.run(
-        [
-            str(script),
-            "--width",
-            str(profile.width),
-            "--height",
-            str(profile.height),
-            "--layout",
-            profile.layout,
-            "--theme",
-            "both",
-            "--suite",
-            suite,
-            "--out",
-            str(profile_dir),
-        ],
+        cmd,
         env=env,
         capture_output=True,
         text=True,
@@ -337,7 +362,8 @@ def run_profile(script: Path, profile: Profile, suite: str, out_dir: Path) -> Pr
     # Remove scratch app-home so artifacts stay clean PNGs.
     app_home = profile_dir / ".app-home"
     if app_home.exists():
-        subprocess.run(["rm", "-rf", str(app_home)], check=False)
+        import shutil
+        shutil.rmtree(app_home, ignore_errors=True)
 
     err = (proc.stderr or proc.stdout or "").strip() if proc.returncode != 0 else ""
     return validate_profile_dir(
@@ -351,19 +377,21 @@ def run_profile(script: Path, profile: Profile, suite: str, out_dir: Path) -> Pr
     )
 
 
-def select_profiles(ids: Iterable[str] | None) -> list[Profile]:
+def select_profiles(ids: Iterable[str] | None, host: str = "linux") -> list[Profile]:
+    base = HOST_MATRICES[host]
     if not ids:
-        return list(MATRIX)
+        return list(base)
     wanted = set(ids)
-    selected = [p for p in MATRIX if p.id in wanted]
+    selected = [p for p in base if p.id in wanted]
     missing = wanted - {p.id for p in selected}
     if missing:
-        raise ValueError(f"Unknown profile id(s): {', '.join(sorted(missing))}")
+        raise ValueError(f"Unknown profile id(s) for host {host}: {', '.join(sorted(missing))}")
     return selected
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run and validate the Regina screenshot matrix.")
+    parser.add_argument("--host", choices=("linux", "macos", "windows"), default="linux")
     parser.add_argument("--suite", choices=("core", "full"), default="core")
     parser.add_argument("--out", type=Path, required=True, help="Output directory for PNGs, contact sheets, and report.json")
     parser.add_argument("--summary", type=Path, default=None, help="Path to write Markdown summary (e.g. $GITHUB_STEP_SUMMARY)")
@@ -374,12 +402,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     script = Path(__file__).resolve().parent / "screenshots.sh"
     out_dir = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    profiles = select_profiles(args.profiles)
+    profiles = select_profiles(args.profiles, host=args.host)
 
     results: list[ProfileResult] = []
     for profile in profiles:
-        print(f"=== {profile.label} ({profile.size}, {profile.layout}) ===", flush=True)
-        res = run_profile(script, profile, args.suite, out_dir)
+        scale_note = f", {profile.scale}x" if profile.scale > 1 else ""
+        print(f"=== [{args.host}] {profile.label} ({profile.size}, {profile.layout}{scale_note}) ===", flush=True)
+        res = run_profile(script, profile, args.suite, out_dir, host=args.host)
         results.append(res)
         status = "PASS" if res.ok else "FAIL"
         print(f"    -> {status} ({res.passed}/{len(res.checks)} PNGs, {res.elapsed_s:.1f}s)", flush=True)
