@@ -58,9 +58,9 @@ MATRIX: tuple[Profile, ...] = (
 )
 
 MACOS_MATRIX: tuple[Profile, ...] = (
-    Profile("macos-1280x800-1x", "macOS 1280x800", 1280, 800, "desktop", scale=1),
-    Profile("macos-1280x800-2x", "macOS 1280x800 (Retina 2x)", 1280, 800, "desktop", scale=2),
-    Profile("macos-1920x1080-1x", "macOS 1920x1080", 1920, 1080, "desktop", scale=1),
+    Profile("macos-1280x800", "macOS 1280x800", 1280, 800, "desktop", scale=1),
+    Profile("macos-1920x1080", "macOS 1920x1080", 1920, 1080, "desktop", scale=1),
+    Profile("macos-2560x1600", "macOS 2560x1600 (2x Retina-class)", 2560, 1600, "desktop", scale=1),
 )
 
 WINDOWS_MATRIX: tuple[Profile, ...] = (

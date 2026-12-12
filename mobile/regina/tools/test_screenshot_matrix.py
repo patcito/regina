@@ -43,10 +43,10 @@ class ScreenshotMatrixTests(unittest.TestCase):
         }
         self.assertTrue(required.issubset(entries))
 
-        macos_entries = {(p.width, p.height, p.layout, p.scale) for p in sm.MACOS_MATRIX}
-        self.assertIn((1280, 800, "desktop", 1), macos_entries)
-        self.assertIn((1280, 800, "desktop", 2), macos_entries)
-        self.assertIn((1920, 1080, "desktop", 1), macos_entries)
+        macos_entries = {(p.width, p.height, p.layout) for p in sm.MACOS_MATRIX}
+        self.assertIn((1280, 800, "desktop"), macos_entries)
+        self.assertIn((1920, 1080, "desktop"), macos_entries)
+        self.assertIn((2560, 1600, "desktop"), macos_entries)
 
         win_entries = {(p.width, p.height, p.layout, p.scale) for p in sm.WINDOWS_MATRIX}
         self.assertIn((1280, 800, "desktop", 1), win_entries)

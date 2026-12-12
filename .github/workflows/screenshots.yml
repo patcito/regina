@@ -259,7 +259,7 @@ jobs:
           if-no-files-found: ignore
 
   macos:
-    name: macOS desktop screenshots (1280x800, Retina 2x, 1920x1080)
+    name: macOS desktop screenshots (1280x800, 1920x1080, 2560x1600)
     if: github.event_name != 'schedule'
     runs-on: xcode-27
     timeout-minutes: 90
