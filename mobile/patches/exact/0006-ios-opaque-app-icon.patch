@@ -1,0 +1,71 @@
+diff --git a/host/apple/image.mjs b/host/apple/image.mjs
+index 23a8d1f6..d8d926bc 100644
+--- a/host/apple/image.mjs
++++ b/host/apple/image.mjs
+@@ -186,7 +186,7 @@ export function bitmapPixels(image, { monochrome = false, file = '' } = {}) {
+     else for (let c = 0; c < 3; c++) pixels[dest + c] = Math.round(image.data[source + 2 - c] * alpha / 255);
+     pixels[dest + bpp - 1] = alpha;
+   }
+-  return { width: image.width, height: image.height, stride, pixels, space: gray ? 2 : image.space ?? 1, ...(gray ? { format: 0x47413820 } : {}), ...(monochrome ? { opaque } : {}) };
++  return { width: image.width, height: image.height, stride, pixels, space: gray ? 2 : image.space ?? 1, ...(gray ? { format: 0x47413820 } : {}), ...(opaque || monochrome ? { opaque } : {}) };
+ }
+ 
+ const sinc = value => value === 0 ? 1 : Math.sin(Math.PI * value) / (Math.PI * value);
+@@ -272,7 +272,11 @@ export async function rasterSvgCommand(args) {
+ }
+ 
+ export function pngBytes(image) {
+-  const png = encodePng(image);
++  let rgb = true;
++  for (let i = 3; i < image.data.length; i += 4) {
++    if (image.data[i] !== 255) { rgb = false; break; }
++  }
++  const png = encodePng(rgb ? { ...image, rgb: true } : image);
+   const wrap = (name, data) => {
+     const chunk = Buffer.alloc(data.length + 12);
+     chunk.writeUInt32BE(data.length); chunk.write(name, 4); data.copy(chunk, 8);
+diff --git a/scripts/png.mjs b/scripts/png.mjs
+index ed266050..b0d44dbe 100644
+--- a/scripts/png.mjs
++++ b/scripts/png.mjs
+@@ -146,6 +146,19 @@ function scanlines({ width, height, data }) {
+   for (let y = 0; y < height; y++) { raw[y * (stride + 1)] = 0; Buffer.from(data.buffer, data.byteOffset + y * stride, stride).copy(raw, y * (stride + 1) + 1); }
+   return deflateSync(raw);
+ }
++function scanlinesRgb({ width, height, data }) {
++  const stride = width * 3;
++  const raw = Buffer.alloc((stride + 1) * height);
++  for (let y = 0; y < height; y++) {
++    const row = y * (stride + 1);
++    raw[row] = 0;
++    for (let x = 0; x < width; x++) {
++      const s = (y * width + x) * 4, d = row + 1 + x * 3;
++      raw[d] = data[s]; raw[d + 1] = data[s + 1]; raw[d + 2] = data[s + 2];
++    }
++  }
++  return deflateSync(raw);
++}
+ const SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+ /** Pixel dimensions from the first 24 bytes of a PNG. */
+ export function pngDimensions(buf) {
+@@ -154,16 +167,17 @@ export function pngDimensions(buf) {
+   return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+ }
+ 
+-function header(width, height) {
++function header(width, height, colorType = 6) {
+   const ihdr = Buffer.alloc(13);
+-  ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4); ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
++  ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4); ihdr[8] = 8; ihdr[9] = colorType; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+   return chunk('IHDR', ihdr);
+ }
+ 
+ /** A PNG buffer from RGBA bytes and optional colour-space chunks. */
+ export function encodePng(image) {
+   const colors = image.colorChunks?.map(([type, data]) => chunk(type, data)) ?? [];
+-  return Buffer.concat([SIGNATURE, header(image.width, image.height), ...colors, chunk('IDAT', scanlines(image)), chunk('IEND', Buffer.alloc(0))]);
++  const rgb = Boolean(image.rgb);
++  return Buffer.concat([SIGNATURE, header(image.width, image.height, rgb ? 2 : 6), ...colors, chunk('IDAT', rgb ? scanlinesRgb(image) : scanlines(image)), chunk('IEND', Buffer.alloc(0))]);
+ }
+ 
+ /** An animated PNG of equal-size RGBA frames, each shown `delayMs` (one for all, or one each), looping. A viewer without APNG shows the first. */
