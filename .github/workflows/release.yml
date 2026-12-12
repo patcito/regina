@@ -38,8 +38,18 @@ on:
         required: false
         default: true
         type: boolean
+      build_macos:
+        description: 'Build and attach macOS core and Regina.app (via desktop-builds.yml)'
+        required: false
+        default: true
+        type: boolean
+      build_windows:
+        description: 'Build and attach Windows desktop app and installer (via desktop-builds.yml)'
+        required: false
+        default: true
+        type: boolean
       desktop:
-        description: 'Then build and attach the Windows/macOS desktop apps and the macOS core (desktop-builds.yml)'
+        description: 'Legacy toggle: when false, disables both build_macos and build_windows'
         required: false
         default: true
         type: boolean
@@ -204,37 +214,84 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ inputs.tag }}
+      BUILD_LINUX: ${{ inputs.build_linux }}
+      NEED_MACOS: ${{ inputs.desktop && inputs.build_macos }}
+      NEED_WINDOWS: ${{ inputs.desktop && inputs.build_windows }}
     defaults:
       run:
         shell: bash
     steps:
-      - name: Download built release assets
+      - name: Ensure release exists or defer draft for desktop-only builds
+        id: prep
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] \
             || { echo "Invalid release tag: $TAG" >&2; exit 1; }
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$BUILD_LINUX" = "true" ]; then
+              echo "error: release ${TAG} does not exist after build-linux" >&2
+              exit 1
+            fi
+            if [ "$NEED_MACOS" != "true" ] && [ "$NEED_WINDOWS" != "true" ]; then
+              echo "error: release ${TAG} does not exist and no platform builds were requested" >&2
+              exit 1
+            fi
+            gh release create "$TAG" --draft --target "$TAG" --title "Regina ${TAG}" --notes "Building platform assets..."
+            echo "defer_publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          asset_count="$(gh release view "$TAG" --json assets --jq '.assets | length')"
+          if [ "$asset_count" -eq 0 ] && [ "$BUILD_LINUX" != "true" ] && { [ "$NEED_MACOS" = "true" ] || [ "$NEED_WINDOWS" = "true" ]; }; then
+            echo "defer_publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "defer_publish=false" >> "$GITHUB_OUTPUT"
+
+      - name: Download built release assets
+        if: steps.prep.outputs.defer_publish != 'true'
+        run: |
+          set -euo pipefail
           VERSION="$(printf '%s' "${TAG#v}" | tr '-' '_')"
           mkdir -p release-assets inspect
 
-          expected=(
-            "regina-core-linux-x86_64.tar.gz"
+          gh release view "$TAG" --json assets --jq '.assets[].name' > asset-names.txt
+          has_linux=false
+          if [ "$BUILD_LINUX" = "true" ] || grep -qx "regina-core-linux-x86_64.tar.gz" asset-names.txt; then
+            has_linux=true
+          fi
+          echo "$has_linux" > has-linux.txt
+
+          if [ "$has_linux" = "true" ]; then
+            expected=(
+              "regina-core-linux-x86_64.tar.gz"
+              "regina-core-windows-x86_64.zip"
+              "regina-core-windows-x86_64-setup.exe"
+              "install.sh"
+              "install.ps1"
+              "regina-core.json"
+              "regina-exact-linux-x86_64.tar.gz"
+              "regina-core-${VERSION}-1-x86_64.pkg.tar.zst"
+              "regina-app-${VERSION}-1-x86_64.pkg.tar.zst"
+            )
+            for f in "${expected[@]}"; do
+              gh release download "$TAG" --pattern "$f" --dir release-assets --clobber
+              test -s "release-assets/$f" || { echo "Missing or empty release asset: $f" >&2; exit 1; }
+            done
+          else
+            for f in install.sh install.ps1 regina-core.json; do
+              if grep -qx "$f" asset-names.txt; then
+                gh release download "$TAG" --pattern "$f" --dir release-assets --clobber
+                test -s "release-assets/$f" || { echo "Empty release asset: $f" >&2; exit 1; }
+              fi
+            done
+          fi
+
+          # Platform assets: checked when present (for desktop-only releases, at least one must exist).
+          optional=(
             "regina-core-windows-x86_64.zip"
             "regina-core-windows-x86_64-setup.exe"
-            "install.sh"
-            "install.ps1"
-            "regina-core.json"
-            "regina-exact-linux-x86_64.tar.gz"
-            "regina-core-${VERSION}-1-x86_64.pkg.tar.zst"
-            "regina-app-${VERSION}-1-x86_64.pkg.tar.zst"
-          )
-
-          for f in "${expected[@]}"; do
-            gh release download "$TAG" --pattern "$f" --dir release-assets --clobber
-            test -s "release-assets/$f" || { echo "Missing or empty release asset: $f" >&2; exit 1; }
-          done
-
-          # desktop-builds.yml's assets: optional, checked when present.
-          optional=(
             "regina-core-macos-aarch64.tar.gz"
             "regina-core-macos-x86_64.tar.gz"
             "regina-app-macos-aarch64.zip"
@@ -242,102 +299,143 @@ jobs:
             "regina-app-windows-x86_64.zip"
             "regina-app-windows-x86_64-setup.exe"
           )
-          gh release view "$TAG" --json assets --jq '.assets[].name' > asset-names.txt
           : > optional-present.txt
           for f in "${optional[@]}"; do
+            if [ "$has_linux" = "true" ] && { [ "$f" = "regina-core-windows-x86_64.zip" ] || [ "$f" = "regina-core-windows-x86_64-setup.exe" ]; }; then
+              continue
+            fi
             if grep -qx "$f" asset-names.txt; then
               gh release download "$TAG" --pattern "$f" --dir release-assets --clobber
               test -s "release-assets/$f" || { echo "Empty release asset: $f" >&2; exit 1; }
               echo "$f" >> optional-present.txt
             fi
           done
-          echo "Optional desktop assets present:"; cat optional-present.txt
+          if [ "$has_linux" != "true" ] && [ ! -s optional-present.txt ]; then
+            echo "error: no platform release assets found on ${TAG}" >&2
+            exit 1
+          fi
+          echo "Optional/platform assets present:"; cat optional-present.txt
 
       - name: Compute asset & unpacked binary SHA-256 and update release
+        if: steps.prep.outputs.defer_publish != 'true'
         run: |
           set -euo pipefail
           VERSION="$(printf '%s' "${TAG#v}" | tr '-' '_')"
           core_pkg="regina-core-${VERSION}-1-x86_64.pkg.tar.zst"
           app_pkg="regina-app-${VERSION}-1-x86_64.pkg.tar.zst"
-
-          tar -xzf release-assets/regina-core-linux-x86_64.tar.gz -C inspect regina-core
-          unzip -q release-assets/regina-core-windows-x86_64.zip -d inspect/windows regina-core.exe rgn.exe
-          tar -xzf release-assets/regina-exact-linux-x86_64.tar.gz -C inspect --wildcards "*/bin/regina-linux"
-
-          # The tarball carries the CLI link; check it is there and points at the core.
+          has_linux="$(cat has-linux.txt)"
           CLI=rgn
-          for name in "$CLI"; do
-            tar -tvzf release-assets/regina-core-linux-x86_64.tar.gz "$name" | grep -q -- "-> regina-core" \
-              || { echo "regina-core-linux-x86_64.tar.gz has no $name -> regina-core link" >&2; exit 1; }
-          done
 
-          # The Windows zip: regina-core.exe and its rgn.exe copy, the same
-          # binary, which the setup exe is too.
-          cmp -s inspect/windows/regina-core.exe inspect/windows/rgn.exe \
-            || { echo "regina-core-windows-x86_64.zip: rgn.exe is not regina-core.exe" >&2; exit 1; }
-          cmp -s inspect/windows/regina-core.exe release-assets/regina-core-windows-x86_64-setup.exe \
-            || { echo "regina-core-windows-x86_64-setup.exe is not the zip's regina-core.exe" >&2; exit 1; }
+          core_bin_sha=""
+          app_bin_sha=""
+          win_bin_sha=""
 
-          # install.sh, install.ps1 and regina-core.json (scripts/release-installers.sh)
-          # must describe these very archives: the app's "install core" runs
-          # install.sh / install.ps1 from /latest/download, and `rgn update`
-          # reads regina-core.json (COMPAT.md H7).
-          core_tar_sha="$(sha256sum release-assets/regina-core-linux-x86_64.tar.gz | awk '{print $1}')"
-          core_url="https://github.com/${GH_REPO}/releases/download/${TAG}/regina-core-linux-x86_64.tar.gz"
-          win_zip_sha="$(sha256sum release-assets/regina-core-windows-x86_64.zip | awk '{print $1}')"
-          win_url="https://github.com/${GH_REPO}/releases/download/${TAG}/regina-core-windows-x86_64.zip"
-          # The macOS cores, when desktop-builds.yml attached them, are in the
-          # manifest too, each by its own url and sha256.
-          mac_targets='[]'
-          mac_entries='{}'
+          if [ "$has_linux" = "true" ]; then
+            tar -xzf release-assets/regina-core-linux-x86_64.tar.gz -C inspect regina-core
+            tar -xzf release-assets/regina-exact-linux-x86_64.tar.gz -C inspect --wildcards "*/bin/regina-linux"
+            for name in "$CLI"; do
+              tar -tvzf release-assets/regina-core-linux-x86_64.tar.gz "$name" | grep -q -- "-> regina-core" \
+                || { echo "regina-core-linux-x86_64.tar.gz has no $name -> regina-core link" >&2; exit 1; }
+            done
+            core_bin_sha="$(sha256sum inspect/regina-core | awk '{print $1}')"
+            app_bin_sha="$(sha256sum inspect/*/bin/regina-linux | awk '{print $1}')"
+          fi
+
+          if [ -f release-assets/regina-core-windows-x86_64.zip ]; then
+            unzip -q release-assets/regina-core-windows-x86_64.zip -d inspect/windows regina-core.exe rgn.exe
+            cmp -s inspect/windows/regina-core.exe inspect/windows/rgn.exe \
+              || { echo "regina-core-windows-x86_64.zip: rgn.exe is not regina-core.exe" >&2; exit 1; }
+            if [ -f release-assets/regina-core-windows-x86_64-setup.exe ]; then
+              cmp -s inspect/windows/regina-core.exe release-assets/regina-core-windows-x86_64-setup.exe \
+                || { echo "regina-core-windows-x86_64-setup.exe is not the zip's regina-core.exe" >&2; exit 1; }
+            fi
+            win_bin_sha="$(sha256sum inspect/windows/regina-core.exe | awk '{print $1}')"
+          fi
+
+          # Verify macOS cores when present
+          expected_targets='[]'
+          expected_entries='{}'
+          if [ -f release-assets/regina-core-linux-x86_64.tar.gz ]; then
+            core_tar_sha="$(sha256sum release-assets/regina-core-linux-x86_64.tar.gz | awk '{print $1}')"
+            core_url="https://github.com/${GH_REPO}/releases/download/${TAG}/regina-core-linux-x86_64.tar.gz"
+            expected_targets="$(jq -c '. + ["linux-x86_64"]' <<<"$expected_targets")"
+            expected_entries="$(jq -c --arg u "$core_url" --arg s "$core_tar_sha" '. + {"linux-x86_64": {url: $u, sha256: $s}}' <<<"$expected_entries")"
+          fi
+          if [ -f release-assets/regina-core-windows-x86_64.zip ]; then
+            win_zip_sha="$(sha256sum release-assets/regina-core-windows-x86_64.zip | awk '{print $1}')"
+            win_url="https://github.com/${GH_REPO}/releases/download/${TAG}/regina-core-windows-x86_64.zip"
+            expected_targets="$(jq -c '. + ["windows-x86_64"]' <<<"$expected_targets")"
+            expected_entries="$(jq -c --arg u "$win_url" --arg s "$win_zip_sha" '. + {"windows-x86_64": {url: $u, sha256: $s}}' <<<"$expected_entries")"
+          fi
           for arch in aarch64 x86_64; do
             f="regina-core-macos-${arch}.tar.gz"
-            grep -qx "$f" optional-present.txt || continue
+            [ -f "release-assets/$f" ] || continue
             tar -tzf "release-assets/$f" | grep -x regina-core >/dev/null || { echo "$f holds no regina-core" >&2; exit 1; }
             tar -tvzf "release-assets/$f" rgn | grep -- "-> regina-core" >/dev/null || { echo "$f has no rgn -> regina-core link" >&2; exit 1; }
-            mac_targets="$(jq -c --arg t "macos-$arch" '. + [$t]' <<<"$mac_targets")"
-            mac_entries="$(jq -c --arg t "macos-$arch" --arg u "https://github.com/${GH_REPO}/releases/download/${TAG}/$f" \
-              --arg s "$(sha256sum "release-assets/$f" | awk '{print $1}')" '. + {($t): {url: $u, sha256: $s}}' <<<"$mac_entries")"
+            expected_targets="$(jq -c --arg t "macos-$arch" '. + [$t]' <<<"$expected_targets")"
+            expected_entries="$(jq -c --arg t "macos-$arch" --arg u "https://github.com/${GH_REPO}/releases/download/${TAG}/$f" \
+              --arg s "$(sha256sum "release-assets/$f" | awk '{print $1}')" '. + {($t): {url: $u, sha256: $s}}' <<<"$expected_entries")"
           done
-          jq -e --arg v "${TAG#v}" --arg u "$core_url" --arg s "$core_tar_sha" --arg wu "$win_url" --arg ws "$win_zip_sha" \
-            --argjson mt "$mac_targets" --argjson me "$mac_entries" '
+
+          if [ -f release-assets/regina-core.json ]; then
+            jq -e --arg v "${TAG#v}" --argjson et "$expected_targets" --argjson ee "$expected_entries" '
               .version == $v
               and (.generation | type) == "number"
-              and (.targets | keys) == (["linux-x86_64", "windows-x86_64"] + $mt | sort)
-              and .targets["linux-x86_64"] == {url: $u, sha256: $s}
-              and .targets["windows-x86_64"] == {url: $wu, sha256: $ws}
-              and (.targets as $t | $me | to_entries | all(.value == $t[.key]))
+              and (.targets | keys) == ($et | sort)
+              and (.targets as $t | $ee | to_entries | all(.value == $t[.key]))
             ' release-assets/regina-core.json >/dev/null \
             || { echo "regina-core.json does not describe ${TAG}'s core archives:" >&2; cat release-assets/regina-core.json >&2; exit 1; }
-          sh -n release-assets/install.sh
-          grep -qx "TAG='${TAG}'" release-assets/install.sh \
-            || { echo "install.sh does not install ${TAG}" >&2; exit 1; }
-          grep -qx "    \$tag = '${TAG}'" release-assets/install.ps1 \
-            || { echo "install.ps1 is not ${TAG}'s" >&2; exit 1; }
-          grep -qx "    \$windows = @('windows-x86_64')" release-assets/install.ps1 \
-            || { echo "install.ps1 does not install ${TAG}'s Windows zip" >&2; exit 1; }
-          if grep -qx regina-app-windows-x86_64.zip optional-present.txt; then
-            grep -qx "    \$apps = @('windows-x86_64')" release-assets/install.ps1 \
-              || { echo "install.ps1 does not know ${TAG}'s Windows desktop app" >&2; exit 1; }
+          fi
+          if [ -f release-assets/install.sh ]; then
+            sh -n release-assets/install.sh
+            grep -qx "TAG='${TAG}'" release-assets/install.sh \
+              || { echo "install.sh does not install ${TAG}" >&2; exit 1; }
+          fi
+          if [ -f release-assets/install.ps1 ]; then
+            grep -qx "    \$tag = '${TAG}'" release-assets/install.ps1 \
+              || { echo "install.ps1 is not ${TAG}'s" >&2; exit 1; }
+            if [ -f release-assets/regina-core-windows-x86_64.zip ]; then
+              grep -qx "    \$windows = @('windows-x86_64')" release-assets/install.ps1 \
+                || { echo "install.ps1 does not install ${TAG}'s Windows zip" >&2; exit 1; }
+            fi
+            if [ -f release-assets/regina-app-windows-x86_64.zip ]; then
+              grep -qx "    \$apps = @('windows-x86_64')" release-assets/install.ps1 \
+                || { echo "install.ps1 does not know ${TAG}'s Windows desktop app" >&2; exit 1; }
+            fi
+          fi
+          if [ -f release-assets/regina-app-windows-x86_64.zip ]; then
             unzip -Z1 release-assets/regina-app-windows-x86_64.zip | grep -iE '^Regina/[^/]+\.exe$' >/dev/null \
               || { echo "regina-app-windows-x86_64.zip holds no Regina/<app>.exe" >&2; exit 1; }
           fi
           for arch in aarch64 x86_64; do
             f="regina-app-macos-${arch}.zip"
-            grep -qx "$f" optional-present.txt || continue
+            [ -f "release-assets/$f" ] || continue
             unzip -Z1 "release-assets/$f" | grep -x 'Regina.app/Contents/Info.plist' >/dev/null \
               || { echo "$f holds no Regina.app" >&2; exit 1; }
           done
 
-          core_bin_sha="$(sha256sum inspect/regina-core | awk '{print $1}')"
-          app_bin_sha="$(sha256sum inspect/*/bin/regina-linux | awk '{print $1}')"
-          win_bin_sha="$(sha256sum inspect/windows/regina-core.exe | awk '{print $1}')"
-
           (
             cd release-assets
-            mapfile -t present < ../optional-present.txt
-            sha256sum regina-core-linux-x86_64.tar.gz regina-core-windows-x86_64.zip regina-core-windows-x86_64-setup.exe \
-              install.sh install.ps1 regina-core.json regina-exact-linux-x86_64.tar.gz "$core_pkg" "$app_pkg" "${present[@]}" > SHA256SUMS.txt
+            sum_files=()
+            for f in \
+              regina-core-linux-x86_64.tar.gz \
+              regina-core-windows-x86_64.zip \
+              regina-core-windows-x86_64-setup.exe \
+              install.sh \
+              install.ps1 \
+              regina-core.json \
+              regina-exact-linux-x86_64.tar.gz \
+              "$core_pkg" \
+              "$app_pkg" \
+              regina-core-macos-aarch64.tar.gz \
+              regina-core-macos-x86_64.tar.gz \
+              regina-app-macos-aarch64.zip \
+              regina-app-macos-x86_64.zip \
+              regina-app-windows-x86_64.zip \
+              regina-app-windows-x86_64-setup.exe; do
+              [ -f "$f" ] && sum_files+=("$f")
+            done
+            sha256sum "${sum_files[@]}" > SHA256SUMS.txt
           )
           sums_sha="$(sha256sum release-assets/SHA256SUMS.txt | awk '{print $1}')"
 
@@ -352,29 +450,35 @@ jobs:
               echo "| \`${file}\` | \`${hash}\` |"
             done < release-assets/SHA256SUMS.txt
             echo "| \`SHA256SUMS.txt\` | \`${sums_sha}\` |"
-            echo ""
-            echo "### Unpacked Binary SHA-256 Checksums"
-            echo ""
-            echo "| Binary | SHA-256 |"
-            echo "| --- | --- |"
-            echo "| \`regina-core\` (static linux-x86_64 musl) | \`${core_bin_sha}\` |"
-            echo "| \`regina-core.exe\` (windows-x86_64, also \`rgn.exe\` and the setup exe) | \`${win_bin_sha}\` |"
-            echo "| \`regina-linux\` (Exact desktop host, linux-x86_64) | \`${app_bin_sha}\` |"
+            if [ -n "$core_bin_sha" ] || [ -n "$win_bin_sha" ] || [ -n "$app_bin_sha" ]; then
+              echo ""
+              echo "### Unpacked Binary SHA-256 Checksums"
+              echo ""
+              echo "| Binary | SHA-256 |"
+              echo "| --- | --- |"
+              [ -n "$core_bin_sha" ] && echo "| \`regina-core\` (static linux-x86_64 musl) | \`${core_bin_sha}\` |"
+              [ -n "$win_bin_sha" ] && echo "| \`regina-core.exe\` (windows-x86_64, also \`rgn.exe\` and the setup exe) | \`${win_bin_sha}\` |"
+              [ -n "$app_bin_sha" ] && echo "| \`regina-linux\` (Exact desktop host, linux-x86_64) | \`${app_bin_sha}\` |"
+            fi
             echo ""
             echo "### Install"
             echo ""
-            echo "- **Arch Linux**: \`sudo pacman -U ${core_pkg} ${app_pkg}\`"
-            echo "- **AUR**: \`yay -S regina-core-bin regina-app-bin\` (or from-source \`regina-core regina-app\`)"
-            echo "- **Linux (core only, no sudo)**: \`curl -fsSL https://github.com/${GH_REPO}/releases/latest/download/install.sh | sh\` installs \`regina-core\` and \`${CLI}\` in \`~/.local/bin\`, checked against \`SHA256SUMS.txt\`"
-            echo "- **Windows (core only, no admin)**: \`irm https://github.com/${GH_REPO}/releases/latest/download/install.ps1 | iex\` in PowerShell, or run \`regina-core-windows-x86_64-setup.exe\`: both install \`regina-core.exe\` and \`rgn.exe\` in \`%LOCALAPPDATA%\\Programs\\regina-core\` and put it on the user PATH (the zip is the same files, portable)"
-            echo "- **Linux VMs (core only, by hand)**: extract \`regina-core-linux-x86_64.tar.gz\` into a folder on PATH: it holds \`regina-core\` and the CLI link \`${CLI} -> regina-core\`"
-            if grep -q '^regina-core-macos-' optional-present.txt; then
+            if [ "$has_linux" = "true" ]; then
+              echo "- **Arch Linux**: \`sudo pacman -U ${core_pkg} ${app_pkg}\`"
+              echo "- **AUR**: \`yay -S regina-core-bin regina-app-bin\` (or from-source \`regina-core regina-app\`)"
+              echo "- **Linux (core only, no sudo)**: \`curl -fsSL https://github.com/${GH_REPO}/releases/latest/download/install.sh | sh\` installs \`regina-core\` and \`${CLI}\` in \`~/.local/bin\`, checked against \`SHA256SUMS.txt\`"
+              echo "- **Linux VMs (core only, by hand)**: extract \`regina-core-linux-x86_64.tar.gz\` into a folder on PATH: it holds \`regina-core\` and the CLI link \`${CLI} -> regina-core\`"
+            fi
+            if [ -f release-assets/regina-core-windows-x86_64.zip ]; then
+              echo "- **Windows (core only, no admin)**: \`irm https://github.com/${GH_REPO}/releases/latest/download/install.ps1 | iex\` in PowerShell, or run \`regina-core-windows-x86_64-setup.exe\`: both install \`regina-core.exe\` and \`rgn.exe\` in \`%LOCALAPPDATA%\\Programs\\regina-core\` and put it on the user PATH (the zip is the same files, portable)"
+            fi
+            if [ -f release-assets/regina-core-macos-aarch64.tar.gz ] || [ -f release-assets/regina-core-macos-x86_64.tar.gz ]; then
               echo "- **macOS (core)**: the same \`curl ... install.sh | sh\` installs \`regina-core\` and \`${CLI}\` in \`~/.local/bin\` (Apple silicon and Intel)"
             fi
-            if grep -q '^regina-app-macos-' optional-present.txt; then
+            if [ -f release-assets/regina-app-macos-aarch64.zip ] || [ -f release-assets/regina-app-macos-x86_64.zip ]; then
               echo "- **macOS (desktop app)**: \`curl -fsSL https://github.com/${GH_REPO}/releases/latest/download/install.sh | REGINA_INSTALL_APP=1 sh\` installs the core and \`Regina.app\` in \`~/Applications\`; or unzip \`regina-app-macos-aarch64.zip\`. Signed ad hoc, not notarized: a browser download needs right-click > Open the first time"
             fi
-            if grep -q '^regina-app-windows-' optional-present.txt; then
+            if [ -f release-assets/regina-app-windows-x86_64-setup.exe ]; then
               echo "- **Windows (desktop app)**: run \`regina-app-windows-x86_64-setup.exe\` (per user, no admin; it installs \`regina-core\` too), or in PowerShell \`\$env:REGINA_INSTALL_APP='1'; irm https://github.com/${GH_REPO}/releases/latest/download/install.ps1 | iex\`. Unsigned: SmartScreen asks once"
             fi
           } > RELEASE_NOTES.md
@@ -385,9 +489,14 @@ jobs:
 
       # Publishing with this job's token starts no other workflow (GitHub's rule
       # for GITHUB_TOKEN events), so the desktop builds are started by name.
-      - name: Start the Windows and macOS desktop builds
-        if: inputs.desktop
-        run: gh workflow run desktop-builds.yml --ref "$TAG" -f tag="$TAG"
+      - name: Start the Windows and/or macOS desktop builds
+        if: inputs.desktop && (inputs.build_macos || inputs.build_windows)
+        run: |
+          gh workflow run desktop-builds.yml \
+            --ref "$TAG" \
+            -f tag="$TAG" \
+            -f build_macos="${{ inputs.build_macos }}" \
+            -f build_windows="${{ inputs.build_windows }}"
 
   publish-aur:
     name: publish AUR (source + -bin)

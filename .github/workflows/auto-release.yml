@@ -1,19 +1,25 @@
-# Automatically cuts a new patch release whenever a change is merged to main.
+# Automatically cuts a new patch release whenever a change is merged to main,
+# building and publishing only the platforms affected by the change.
 #
 # What it does:
 #   1. Serializes rapid merges via concurrency (cancel-in-progress: false).
 #   2. Skips release-bump commits, [skip release] commits, bot pushes, and
-#      commits already tagged with vX.Y.Z (so queued runs after a batch of
-#      back-to-back merges do not cut empty releases).
-#   3. Computes the next patch version from server/Cargo.toml and existing
-#      vX.Y.Z tags via scripts/next-release-version.sh.
-#   4. Runs scripts/bump-version.sh, commits "chore(release): bump version to
-#      X.Y.Z [skip ci]", tags vX.Y.Z, and pushes main + tag atomically.
-#   5. Dispatches release.yml via workflow_dispatch (tags pushed with the
-#      default GITHUB_TOKEN do not trigger on: push: tags workflows), which
-#      builds Linux/Windows-core/Arch packages, publishes the GitHub Release
-#      and all 4 AUR packages, and dispatches desktop-builds.yml for macOS
-#      and Windows.
+#      commits already tagged with vX.Y.Z.
+#   3. Selects target platforms via scripts/select-release-platforms.sh:
+#      - explicit commit overrides: [release:linux], [release:aur],
+#        [release:macos], [release:windows], [release:desktop], [release:all],
+#        [release:none], or comma-separated e.g. [release:macos,windows]
+#      - automatic path-based selection since the previous vX.Y.* tag
+#      - manual workflow_dispatch booleans (build_linux, publish_aur,
+#        build_macos, build_windows)
+#      Skips cutting a release when no desktop/server platform is affected
+#      (for example, mobile-only or docs-only commits).
+#   4. Computes the next patch version via scripts/next-release-version.sh,
+#      updates all 4 version files via scripts/bump-version.sh, commits
+#      "chore(release): bump version to X.Y.Z [skip ci]", tags vX.Y.Z, and
+#      pushes main + tag atomically.
+#   5. Dispatches release.yml via workflow_dispatch with the selected platform
+#      flags (tags pushed with GITHUB_TOKEN do not trigger on: push: tags).
 name: auto-release
 
 on:
@@ -28,9 +34,29 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Compute and print the next version without pushing or dispatching release.yml'
+        description: 'Compute version and platforms without pushing or dispatching release.yml'
         required: false
         default: false
+        type: boolean
+      build_linux:
+        description: 'Build and publish Linux core, Windows core, Linux desktop app, and Arch packages'
+        required: false
+        default: true
+        type: boolean
+      publish_aur:
+        description: 'Publish all 4 AUR packages (requires build_linux)'
+        required: false
+        default: true
+        type: boolean
+      build_macos:
+        description: 'Build and attach macOS core and Regina.app'
+        required: false
+        default: true
+        type: boolean
+      build_windows:
+        description: 'Build and attach Windows desktop app and installer'
+        required: false
+        default: true
         type: boolean
 
 permissions:
@@ -43,7 +69,7 @@ concurrency:
 
 jobs:
   cut-release:
-    name: bump version, tag & dispatch release
+    name: select platforms, bump version, tag & dispatch release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: >-
@@ -61,6 +87,10 @@ jobs:
       GH_REPO: ${{ github.repository }}
       DRY_RUN: ${{ inputs.dry_run == true && '1' || '0' }}
       EVENT_NAME: ${{ github.event_name }}
+      INPUT_BUILD_LINUX: ${{ inputs.build_linux }}
+      INPUT_PUBLISH_AUR: ${{ inputs.publish_aur }}
+      INPUT_BUILD_MACOS: ${{ inputs.build_macos }}
+      INPUT_BUILD_WINDOWS: ${{ inputs.build_windows }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -68,7 +98,7 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Bump version, tag, and push atomically
+      - name: Select platforms, bump version, tag, and push atomically
         id: release
         run: |
           set -euo pipefail
@@ -78,6 +108,11 @@ jobs:
 
           pushed=0
           tag=""
+          build_linux=false
+          publish_aur=false
+          build_macos=false
+          build_windows=false
+
           for attempt in 1 2 3; do
             git fetch --prune --tags origin main
             git checkout -B main origin/main
@@ -86,9 +121,21 @@ jobs:
             head_msg="$(git log -1 --format=%B HEAD)"
             head_subject="$(git log -1 --format=%s HEAD)"
 
-            # Skip if origin/main HEAD is already released or opted out.
-            # (Covers queued runs when multiple PRs merge back-to-back.)
-            if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              build_linux="${INPUT_BUILD_LINUX:-true}"
+              publish_aur="${INPUT_PUBLISH_AUR:-true}"
+              build_macos="${INPUT_BUILD_MACOS:-true}"
+              build_windows="${INPUT_BUILD_WINDOWS:-true}"
+              if [ "$publish_aur" = "true" ] && [ "$build_linux" != "true" ]; then
+                build_linux=true
+              fi
+              should_release=false
+              if [ "$build_linux" = "true" ] || [ "$publish_aur" = "true" ] || [ "$build_macos" = "true" ] || [ "$build_windows" = "true" ]; then
+                should_release=true
+              fi
+              reason="manual workflow_dispatch inputs"
+            else
+              # Skip if origin/main HEAD is already released or opted out.
               existing_tag="$(git tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' | head -n 1 || true)"
               if [ -n "$existing_tag" ]; then
                 echo "HEAD ${head_sha} is already tagged (${existing_tag}); skipping."
@@ -107,16 +154,35 @@ jobs:
                 echo "released=false" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
+
+              selection="$(scripts/select-release-platforms.sh --repo . --head HEAD)"
+              echo "$selection"
+              should_release="$(printf '%s\n' "$selection" | sed -n 's/^should_release=//p')"
+              build_linux="$(printf '%s\n' "$selection" | sed -n 's/^build_linux=//p')"
+              publish_aur="$(printf '%s\n' "$selection" | sed -n 's/^publish_aur=//p')"
+              build_macos="$(printf '%s\n' "$selection" | sed -n 's/^build_macos=//p')"
+              build_windows="$(printf '%s\n' "$selection" | sed -n 's/^build_windows=//p')"
+              reason="$(printf '%s\n' "$selection" | sed -n 's/^reason=//p')"
+            fi
+
+            if [ "$should_release" != "true" ]; then
+              echo "Skipping release for ${head_sha}: ${reason}"
+              echo "released=false" >> "$GITHUB_OUTPUT"
+              exit 0
             fi
 
             next_ver="$(scripts/next-release-version.sh)"
             tag="v${next_ver}"
-            echo "Attempt ${attempt}: next release version is ${next_ver} (tag ${tag}) on top of ${head_sha}"
+            echo "Attempt ${attempt}: next release ${tag} on ${head_sha} (linux=${build_linux}, aur=${publish_aur}, macos=${build_macos}, windows=${build_windows}; ${reason})"
 
             if [ "$DRY_RUN" = "1" ]; then
               echo "dry_run=true: would bump to ${next_ver}, tag ${tag}, and dispatch release.yml"
               echo "released=false" >> "$GITHUB_OUTPUT"
               echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+              echo "build_linux=${build_linux}" >> "$GITHUB_OUTPUT"
+              echo "publish_aur=${publish_aur}" >> "$GITHUB_OUTPUT"
+              echo "build_macos=${build_macos}" >> "$GITHUB_OUTPUT"
+              echo "build_windows=${build_windows}" >> "$GITHUB_OUTPUT"
               exit 0
             fi
 
@@ -151,16 +217,21 @@ jobs:
           echo "released=true" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "build_linux=${build_linux}" >> "$GITHUB_OUTPUT"
+          echo "publish_aur=${publish_aur}" >> "$GITHUB_OUTPUT"
+          echo "build_macos=${build_macos}" >> "$GITHUB_OUTPUT"
+          echo "build_windows=${build_windows}" >> "$GITHUB_OUTPUT"
 
       - name: Dispatch release workflow
         if: steps.release.outputs.released == 'true'
         run: |
           set -euo pipefail
           tag="${{ steps.release.outputs.tag }}"
-          echo "Dispatching release.yml for ${tag} (commit ${{ steps.release.outputs.sha }})"
+          echo "Dispatching release.yml for ${tag} (linux=${{ steps.release.outputs.build_linux }}, aur=${{ steps.release.outputs.publish_aur }}, macos=${{ steps.release.outputs.build_macos }}, windows=${{ steps.release.outputs.build_windows }})"
           gh workflow run release.yml \
             --ref main \
             -f tag="$tag" \
-            -f build_linux=true \
-            -f publish_aur=true \
-            -f desktop=true
+            -f build_linux="${{ steps.release.outputs.build_linux }}" \
+            -f publish_aur="${{ steps.release.outputs.publish_aur }}" \
+            -f build_macos="${{ steps.release.outputs.build_macos }}" \
+            -f build_windows="${{ steps.release.outputs.build_windows }}"
