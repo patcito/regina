@@ -2356,7 +2356,9 @@ impl AppCore {
             ..Default::default()
         };
         let configs = self.all_configs();
-        for h in self.ordered_hosts(&active) {
+        // Keep hosts in their added/reordered order rather than hoisting the active host to the top:
+        // pairing a new host or switching hosts must not shift existing spaces or Ctrl+1..9 indices.
+        for h in configs.iter().cloned() {
             if !q.host.is_empty() && q.host != h.id {
                 continue;
             }
@@ -4094,5 +4096,75 @@ mod tests {
         // Shell tab without cwd falls back to title then label.
         let shell_no_cwd = base(false, "", "", "zsh", "", "Tab 2");
         assert_eq!(shell_no_cwd.tab_text(), "zsh");
+    }
+
+    #[test]
+    fn home_keeps_hosts_in_added_order_without_hoisting_active_host() {
+        let mut a = AppCore::new(Box::new(MockBackend::new()));
+        let pin = "a".repeat(64);
+        let mk = |name: &str, addr: &str| PairingInfo {
+            name: name.into(),
+            address: addr.into(),
+            port: 4433,
+            cert_sha256: pin.clone(),
+            token: "secret-token-0123456789".into(),
+            ..Default::default()
+        };
+        let PairOutcome::Added(h1) = a.pair(mk("Workstation", "100.64.0.1"), false).unwrap() else { panic!("h1") };
+        let PairOutcome::Added(h2) = a.pair(mk("Laptop", "100.64.0.2"), false).unwrap() else { panic!("h2") };
+        let PairOutcome::Added(h3) = a.pair(mk("Kids Laptop", "100.64.0.3"), false).unwrap() else { panic!("h3") };
+
+        // Even when the newly paired third host is active, hosts stay in added order.
+        let view = a.home(&HomeQuery { active: h3.clone(), ..Default::default() });
+        let ids: Vec<&str> = view.hosts.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec![h1.as_str(), h2.as_str(), h3.as_str()]);
+        assert_eq!(view.active_host, h3);
+        assert!(view.hosts[2].active && !view.hosts[0].active);
+
+        // Explicit host reordering moves the host to the new position and keeps it there.
+        a.move_host(&h3, -2).unwrap();
+        let reordered = a.home(&HomeQuery { active: h2.clone(), ..Default::default() });
+        let ids: Vec<&str> = reordered.hosts.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec![h3.as_str(), h1.as_str(), h2.as_str()]);
+    }
+
+    #[test]
+    fn new_space_appends_at_bottom_and_space_move_reorders() {
+        let mut a = demo_app();
+        let before: Vec<String> = a
+            .home(&HomeQuery { host: "demostudio".into(), ..Default::default() })
+            .hosts[0]
+            .workspaces
+            .iter()
+            .map(|w| w.space.clone())
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert!(before.len() >= 2);
+
+        a.workspace_op("space.new", "demostudio", "", "", "Kids Laptop").unwrap();
+        a.tick(2000.0);
+        let after: Vec<String> = a
+            .home(&HomeQuery { host: "demostudio".into(), ..Default::default() })
+            .hosts[0]
+            .workspaces
+            .iter()
+            .map(|w| w.space.clone())
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(&after[..before.len()], &before[..], "existing spaces must keep their positions");
+        assert_eq!(after.len(), before.len() + 1);
+
+        let moved = after.last().unwrap().clone();
+        a.workspace_op("space.move", "demostudio", &moved, "", "1").unwrap();
+        a.tick(2500.0);
+        let reordered: Vec<String> = a
+            .home(&HomeQuery { host: "demostudio".into(), ..Default::default() })
+            .hosts[0]
+            .workspaces
+            .iter()
+            .map(|w| w.space.clone())
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(reordered[0], moved);
     }
 }

@@ -987,6 +987,15 @@ component Regina
   state bgError = ""
   // A tab being dragged to a new place (its id), "" when none.
   state tabDragging = ""
+  state spaceDragHost = ""
+  state spaceDragId = ""
+  state spaceDragMachine = ""
+  state hostDragId = ""
+  state spacePanHost = ""
+  state spacePanId = ""
+  state spacePanDY = 0
+  state hostPanId = ""
+  state hostPanDY = 0
   // The previous (desktop) app's settings were applied (or it had none): done once.
   state legacySettingsApplied = false persist
   // The desktop's settings file (settings.json) was last applied at this revision, and the
@@ -3061,8 +3070,7 @@ component Regina
         toast = `No agent ${arg}`
   action unsettleTab(id: string)
     settledTabs = id == "" ? settledTabs.filter(x => not term.tabs.map(t => t.id).includes(x)) : settledTabs.filter(x => x != id)
-  // A tab dragged onto another tab's place takes it (the 1-based position the menus' Move entries use). A space cannot be
-  // dragged: Exact refuses `draggable` inside a grouped list's rows (lower-draggable-grouped), so spaces move from their menu.
+  // A tab dragged onto another tab's place takes it (the 1-based position the menus' Move entries use).
   action tabDragStart(id: string)
     tabDragging = id
   action tabDragEnd
@@ -3072,6 +3080,70 @@ component Regina
     tabDragging = ""
     if moved != "" and target != "" and moved != target and pos > 0
       wsDo("tab.move", term.host, term.space, moved, `${pos}`)
+  // Desktop sidebar drag-to-reorder for spaces (within their host/machine) and hosts.
+  action spaceDragStart(host: string, id: string, machine: string)
+    spaceDragHost = host
+    spaceDragId = id
+    spaceDragMachine = machine
+  action spaceDragEnd
+    spaceDragHost = ""
+    spaceDragId = ""
+    spaceDragMachine = ""
+  action spaceDropped(host: string, target: string, machine: string, pos: number)
+    let moved = spaceDragId
+    let fromHost = spaceDragHost
+    let fromMachine = spaceDragMachine
+    spaceDragHost = ""
+    spaceDragId = ""
+    spaceDragMachine = ""
+    if moved != "" and fromHost == host and fromMachine == machine and target != "" and moved != target and pos > 0
+      wsDo("space.move", host, moved, "", `${pos}`)
+  action hostDragStart(id: string)
+    hostDragId = id
+  action hostDragEnd
+    hostDragId = ""
+  action hostDropped(target: string)
+    let moved = hostDragId
+    hostDragId = ""
+    if moved != "" and target != "" and moved != target
+      let ids = home.hosts.map(h => h.id)
+      let from = ids.indexOf(moved)
+      let to = ids.indexOf(target)
+      if from >= 0 and to >= 0 and from != to
+        moveHost(moved, to - from)
+  // Mobile touch drag-to-reorder handles (grouped lists forbid HTML5 `draggable`, so handles use `pan`).
+  action spacePan(host: string, id: string, dx: number, dy: number)
+    if spacePanHost != host or spacePanId != id
+      spacePanHost = host
+      spacePanId = id
+      spacePanDY = 0
+      if haptics
+        haptic("selection")
+    spacePanDY = spacePanDY + dy
+  action spacePanEnd(host: string, id: string, pos: number, vx: number, vy: number)
+    let dy = spacePanHost == host and spacePanId == id ? spacePanDY : 0
+    spacePanHost = ""
+    spacePanId = ""
+    spacePanDY = 0
+    let delta = dy <= -24 ? -max(1, floor((-dy + 22) / 44)) : (dy >= 24 ? max(1, floor((dy + 22) / 44)) : 0)
+    if delta != 0 and pos > 0
+      let target = max(1, pos + delta)
+      if target != pos
+        wsDo("space.move", host, id, "", `${target}`)
+  action hostPan(id: string, dx: number, dy: number)
+    if hostPanId != id
+      hostPanId = id
+      hostPanDY = 0
+      if haptics
+        haptic("selection")
+    hostPanDY = hostPanDY + dy
+  action hostPanEnd(id: string, vx: number, vy: number)
+    let dy = hostPanId == id ? hostPanDY : 0
+    hostPanId = ""
+    hostPanDY = 0
+    let delta = dy <= -28 ? -max(1, floor((-dy + 32) / 64)) : (dy >= 28 ? max(1, floor((dy + 32) / 64)) : 0)
+    if delta != 0
+      moveHost(id, delta)
   action aimSpace(host: string, space: string, name: string)
     wsHost = host
     wsSpace = space
@@ -3944,7 +4016,7 @@ component Regina
                   for h in home.hosts key=h.id
                     column flex-shrink=0 padding-top=8
                       column flex-shrink=0
-                        row gap=7 align-items="center" height=28 padding="0 4px 0 8px" border-radius=7 background-color=ui.raised border-width=1 border-style="solid" border-color=ui.border opacity=(h.stateKind == "online" ? 1 : 0.7) hover=sideHovered(`host-${h.id}`) contextmenu=aimHost(h.id, h.name, h.stateKind) contextPopover="hostblock-menu" testId=`host-${h.id}`
+                        row gap=7 align-items="center" height=28 padding="0 4px 0 8px" border-radius=7 background-color=ui.raised border-width=1 border-style="solid" border-color=ui.border opacity=(hostDragId == h.id ? 0.45 : (h.stateKind == "online" ? 1 : 0.7)) draggable=true dataTransfer=DataTransfer(text=h.name) dragstart=hostDragStart(h.id) dragend=hostDragEnd drop=hostDropped(h.id) hover=sideHovered(`host-${h.id}`) contextmenu=aimHost(h.id, h.name, h.stateKind) contextPopover="hostblock-menu" testId=`host-${h.id}`
                           image h.symbol aria-hidden=true color=ui.fg width=14 height=14 testId=`host-icon-${h.id}`
                           text h.name font-size=11 font-weight=700 letter-spacing=0.6 text-transform="uppercase" color=ui.fg flex=1 min-width=0 line-clamp=1 testId=`host-title-${h.id}`
                           if h.stateKind != "online"
@@ -3963,7 +4035,7 @@ component Regina
                       if not collapsed.includes(`host-${h.id}`)
                         for s in h.sections key=s.key
                           if s.space != ""
-                            row align-items="center" gap=2 height=30 margin-top=2 padding="0 4px 0 8px" border-radius=8 background-color=(s.rows.filter(r => r.key == termKey).length > 0 ? ui.fill : "transparent") hover=sideHovered(s.key) testId=`section-${s.key}`
+                            row align-items="center" gap=2 height=30 margin-top=2 padding="0 4px 0 8px" border-radius=8 background-color=(s.rows.filter(r => r.key == termKey).length > 0 ? ui.fill : "transparent") opacity=(spaceDragId == s.space and spaceDragHost == h.id ? 0.45 : 1) draggable=true dataTransfer=DataTransfer(text=s.name) dragstart=spaceDragStart(h.id, s.space, s.machine) dragend=spaceDragEnd drop=spaceDropped(h.id, s.space, s.machine, s.pos) hover=sideHovered(s.key) testId=`section-${s.key}`
                               if s.rows.length > 0
                                 link id="row" href=path("terminal", spaceOpenKey(recentTerms, s.rows.map(r => r.key))) pointerup=sideUp contextmenu=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) contextPopover="space-menu" display="flex" align-items="center" gap=8 flex=1 min-width=0 height="100%" testId=`space-${s.key}`
                                   // A worktree under its repo's main checkout (0.1.27's ├─ └─).
@@ -4089,11 +4161,14 @@ component Regina
                   for h in home.hosts key=h.id
                     section
                       header
-                        row gap=8 align-items="center" opacity=(h.stateKind == "online" ? 1 : 0.6) testId=`host-${h.id}`
+                        row gap=8 align-items="center" opacity=(hostPanId == h.id ? 0.6 : (h.stateKind == "online" ? 1 : 0.6)) testId=`host-${h.id}`
                           image h.symbol aria-hidden=true
                           text h.name font-weight=600 flex=1 min-width=0 color=ui.fg testId=`host-title-${h.id}`
                           if h.stateKind != "online"
                             text h.stateLabel font="-exact-caption1" color=ui.muted line-clamp=1 testId=`host-state-${h.id}`
+                          if home.hosts.length > 1
+                            view touch-action="none" pan=hostPan(h.id) panrelease=hostPanEnd(h.id) padding=4 display="flex" align-items="center" justify-content="center" aria-label=`Reorder ${h.name}` testId=`host-drag-${h.id}`
+                              image "symbol:icon.updown" color=(hostPanId == h.id ? ui.accent : ui.muted) font="-exact-footnote"
                           button press=aimHost(h.id, h.name, h.stateKind) popovertarget="hostblock-menu" aria-label=`${h.name} Actions` appearance="none" padding=4 testId=`host-more-${h.id}`
                             image "symbol:more" color=ui.muted
                       if h.sections.length == 0
@@ -4102,13 +4177,16 @@ component Regina
                     for s in h.sections key=s.key
                       section
                         header
-                          row gap=6 align-items="center" testId=`section-${s.key}`
+                          row gap=6 align-items="center" opacity=(spacePanId == s.space and spacePanHost == h.id ? 0.6 : 1) testId=`section-${s.key}`
                             text s.name flex=1 min-width=0 line-clamp=1 font="-exact-footnote" font-weight=400 color=ui.muted testId=`section-name-${s.key}`
                             if s.machine != ""
                               text s.machine font="-exact-caption2" color=ui.muted line-clamp=1 flex-shrink=0 max-width="40%" testId=`section-machine-${s.key}`
                             image s.statusSymbol aria-label=`${s.name}: ${s.status}` color=ui.muted font="-exact-footnote"
                             button press=newSession(h.id, s.key) aria-label=`New Session in ${s.name}` appearance="none" padding=4 testId=`new-${s.key}`
                               image "symbol:add" color=ui.muted font="-exact-footnote"
+                            if s.space != "" and (s.canUp or s.canDown)
+                              view touch-action="none" pan=spacePan(h.id, s.space) panrelease=spacePanEnd(h.id, s.space, s.pos) padding=4 display="flex" align-items="center" justify-content="center" aria-label=`Reorder ${s.name}` testId=`space-drag-${s.key}`
+                                image "symbol:icon.updown" color=(spacePanId == s.space and spacePanHost == h.id ? ui.accent : ui.muted) font="-exact-footnote"
                             if s.space != ""
                               button press=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) popovertarget="space-menu" aria-label=`${s.name} Actions` appearance="none" padding=4 testId=`space-more-${s.key}`
                                 image "symbol:more" color=ui.muted font="-exact-footnote"
