@@ -113,7 +113,8 @@ render "$icons/regina-icon.svg" 1024 assets/regina-logo.png
 # transparent pixels, fills the background with the colour of its first pixel,
 # so every transparent pixel carries the background colour.
 if [[ -d mobile/regina/assets ]]; then
-  render "$icons/regina-icon-square.svg" 1024 mobile/regina/assets/icon.png
+  rsvg-convert -w 1024 -h 1024 "$icons/regina-icon-square.svg" -o "$tmp/ios-icon.png"
+  magick "$tmp/ios-icon.png" -background "$BG" -alpha remove -alpha off -define png:exclude-chunks=date,time -strip "PNG24:mobile/regina/assets/icon.png"
   rsvg-convert -w 1024 -h 1024 "$icons/regina-icon-foreground.svg" -o "$tmp/fg.png"
   magick "$tmp/fg.png" -background "$BG" -alpha background -define png:exclude-chunks=date,time -strip "PNG32:mobile/regina/assets/icon-adaptive.png"
 fi
