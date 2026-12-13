@@ -328,6 +328,13 @@ def enforce_allowlist_and_validate(out_dir: Path, allowed: frozenset[str] = ALLO
     return checks, violations
 
 
+def make_app_home() -> Path:
+    """Create a short 0700 temp dir for REGINA_APP_HOME so regina-app.sock stays well under AF_UNIX SUN_LEN (108 bytes)."""
+    app_home = Path(tempfile.mkdtemp(prefix="rgn-live-"))
+    os.chmod(app_home, 0o700)
+    return app_home
+
+
 def _run_live_capture(
     app_dir: Path,
     out_dir: Path,
@@ -347,9 +354,7 @@ def _run_live_capture(
     `controlInbox` only polls while `desktop == true`, so for phone terminal captures we send
     `space.select` *before* switching to `layout-phone`.
     """
-    app_home = out_dir / f".app-home-{tag}"
-    shutil.rmtree(app_home, ignore_errors=True)
-    app_home.mkdir(parents=True, exist_ok=True)
+    app_home = make_app_home()
 
     env = os.environ.copy()
     # Never leak the pairing link into child process environments.

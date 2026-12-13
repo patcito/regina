@@ -138,6 +138,16 @@ class LiveDemoScreenshotTests(unittest.TestCase):
         payload = lds.select_first_space_payload()
         self.assertEqual(payload, {"do": "space.select", "args": {"index": 1}})
 
+    def test_app_home_socket_path_stays_under_sun_len(self) -> None:
+        app_home = lds.make_app_home()
+        try:
+            self.assertEqual(stat.S_IMODE(app_home.stat().st_mode), 0o700)
+            sock_bytes = str(app_home / "regina-app.sock").encode("utf-8")
+            self.assertLess(len(sock_bytes), 100, f"socket path too long for AF_UNIX SUN_LEN: {sock_bytes!r}")
+        finally:
+            lds.shred_and_remove(app_home / "nonexistent", app_home)
+        self.assertFalse(app_home.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
