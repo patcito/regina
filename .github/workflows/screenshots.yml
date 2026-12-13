@@ -17,13 +17,14 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: 'Screenshot suite to run across the matrix (core or full)'
+        description: 'Screenshot suite to run (core, full, or live-demo only)'
         required: false
         default: 'core'
         type: choice
         options:
           - core
           - full
+          - live-demo
 
 permissions:
   contents: read
@@ -46,6 +47,7 @@ defaults:
 jobs:
   matrix:
     name: Screenshot matrix (phone, tablet, iPad, desktop)
+    if: inputs.suite != 'live-demo'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -160,7 +162,7 @@ jobs:
   live-demo:
     name: Live demo-server screenshots (allowlisted session/terminal screens)
     needs: [matrix]
-    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: always() && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (inputs.suite == 'live-demo' || needs.matrix.result == 'success')
     environment: review-demo
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -260,7 +262,7 @@ jobs:
 
   macos:
     name: macOS desktop screenshots (1280x800, 1920x1080, 2560x1600)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && inputs.suite != 'live-demo'
     runs-on: xcode-27
     timeout-minutes: 90
     steps:
@@ -373,7 +375,7 @@ jobs:
 
   windows:
     name: Windows desktop screenshots (1280x800, 1920x1080)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && inputs.suite != 'live-demo'
     runs-on: windows-2022
     timeout-minutes: 90
     steps:

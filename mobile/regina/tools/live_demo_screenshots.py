@@ -5,7 +5,9 @@ Reads `REGINA_DEMO_PAIR_LINK` strictly from the environment (never argv), masks 
 raw link and every derived secret (token, fingerprint, endpoints, core id) via
 GitHub Actions `::add-mask::`, writes the link only to a 0600 temp file (shredded
 and deleted in a finally block), pairs over the local `$REGINA_APP_HOME/regina-app.sock`
-Unix socket, and captures ONLY allowlisted session/terminal screens.
+Unix socket during a single headless Exact run (using `clock ... real until <signal>`),
+opens an existing live space read-only (`space.select`), and captures ONLY allowlisted
+session/terminal screens.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -216,6 +219,14 @@ def derive_secret_masks(raw_link: str, info: PairingInfo | None) -> list[str]:
     return masks
 
 
+def sanitize_secrets(text: str, masks: Sequence[str]) -> str:
+    """Scrub every secret value from text before printing to stderr, reports, or summaries."""
+    cleaned = text
+    for secret in sorted((m for m in masks if m), key=len, reverse=True):
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
 def emit_github_masks(masks: Iterable[str], stream=None) -> None:
     out = stream if stream is not None else sys.stdout
     for secret in masks:
@@ -284,6 +295,11 @@ def wait_for_socket(sock_path: Path, timeout_s: float = 20.0) -> None:
     raise TimeoutError(f"control socket did not appear within {timeout_s:.0f}s")
 
 
+def select_first_space_payload() -> dict:
+    """Read-only control command to display the first live space/terminal without writing."""
+    return {"do": {"command": "space.select", "args": {"index": 1}}}
+
+
 def enforce_allowlist_and_validate(out_dir: Path, allowed: frozenset[str] = ALLOWED_FILENAMES) -> tuple[list[sm.ShotCheck], list[str]]:
     """Verify ONLY allowlisted session/terminal PNGs exist, and every one is valid and non-blank.
 
@@ -310,11 +326,6 @@ def enforce_allowlist_and_validate(out_dir: Path, allowed: frozenset[str] = ALLO
     return checks, violations
 
 
-def _run_agent(app_dir: Path, session: str, env: dict[str, str], extra_args: Sequence[str]) -> subprocess.CompletedProcess:
-    cmd = ["bun", "--no-env-file", "exact.mjs", "agent", "linux", "--session", session, *extra_args]
-    return subprocess.run(cmd, cwd=app_dir, env=env, capture_output=True, text=True)
-
-
 def capture_live_layout(
     app_dir: Path,
     out_dir: Path,
@@ -324,8 +335,8 @@ def capture_live_layout(
     height: int,
     sessions_name: str,
     terminal_name: str,
+    masks: Sequence[str] = (),
 ) -> None:
-    session = f"live-demo-{layout}"
     app_home = out_dir / f".app-home-{layout}"
     shutil.rmtree(app_home, ignore_errors=True)
     app_home.mkdir(parents=True, exist_ok=True)
@@ -343,87 +354,139 @@ def capture_live_layout(
     env["EXACT_FEEDBACK"] = "0"
 
     sock_path = app_home / "regina-app.sock"
+    paired_sig = app_home / "paired.done"
+    selected_sig = app_home / "selected.done"
+    sess_light = out_dir / f"{sessions_name}-light.png"
+    sess_dark = out_dir / f"{sessions_name}-dark.png"
+    term_light = out_dir / f"{terminal_name}-light.png"
+    term_dark = out_dir / f"{terminal_name}-dark.png"
+
+    ops: list[str] = [
+        "bun",
+        "--no-env-file",
+        "exact.mjs",
+        "agent",
+        "linux",
+        "--reset-storage",
+        "--size",
+        f"{width}x{height}",
+        "clock +1000",
+        # Keep the app ticking in real time while the helper thread pairs over regina-app.sock
+        # and waits for the live demo server to report online + sessions.
+        f"clock +25000 real until {paired_sig}",
+    ]
+    if layout == "phone":
+        ops.extend(
+            [
+                "tap open-settings",
+                "clock settle",
+                "tap settings-interface",
+                "clock settle",
+                "tap layout-phone",
+                "back",
+                "clock settle",
+            ]
+        )
+    ops.extend(
+        [
+            "clock +2000 real",
+            "clock settle",
+            "clock data",
+            "prefer prefers-color-scheme light",
+            "clock settle",
+            f"screenshot {sess_light}",
+            "prefer prefers-color-scheme dark",
+            "clock settle",
+            f"screenshot {sess_dark}",
+            # Wait for helper thread to select the first live space (read-only space.select).
+            f"clock +10000 real until {selected_sig}",
+            "clock +3000 real",
+            "clock settle",
+            "clock data",
+            "prefer prefers-color-scheme light",
+            "clock settle",
+            f"screenshot {term_light}",
+            "prefer prefers-color-scheme dark",
+            "clock settle",
+            f"screenshot {term_dark}",
+        ]
+    )
+
+    thread_error: list[str] = []
+
+    def driver_helper() -> None:
+        try:
+            wait_for_socket(sock_path, timeout_s=20.0)
+            info = parse_pairing_link(secret_path.read_text(encoding="utf-8"))
+            reply = send_control_rpc(sock_path, info.to_control_payload(replace=True), timeout_s=10.0)
+            if reply.get("error"):
+                thread_error.append(f"live pairing failed: {reply.get('error')}")
+                paired_sig.write_text("err\n", encoding="utf-8")
+                selected_sig.write_text("err\n", encoding="utf-8")
+                return
+
+            # Wait up to 18s for the paired host to connect and publish terminals.
+            deadline = time.monotonic() + 18.0
+            while time.monotonic() < deadline:
+                try:
+                    hosts_reply = send_control_rpc(sock_path, {"hosts": True}, timeout_s=4.0)
+                    hosts = hosts_reply.get("hosts") or []
+                    online = any(
+                        isinstance(h, dict) and str(h.get("state", "")).lower() in ("online", "connected")
+                        for h in hosts
+                    )
+                    if online:
+                        ls_reply = send_control_rpc(sock_path, {"ls": True}, timeout_s=4.0)
+                        if ls_reply.get("terminals"):
+                            break
+                except Exception:
+                    pass
+                time.sleep(0.5)
+            paired_sig.write_text("ok\n", encoding="utf-8")
+
+            # Wait for sessions screenshots to be written before selecting the first live space.
+            shot_deadline = time.monotonic() + 15.0
+            while time.monotonic() < shot_deadline and not sess_dark.is_file():
+                time.sleep(0.25)
+
+            sel_reply = send_control_rpc(sock_path, select_first_space_payload(), timeout_s=6.0)
+            if sel_reply.get("error"):
+                thread_error.append(f"space.select failed: {sel_reply.get('error')}")
+            selected_sig.write_text("ok\n", encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            thread_error.append(f"control helper error: {exc}")
+            try:
+                paired_sig.write_text("err\n", encoding="utf-8")
+                selected_sig.write_text("err\n", encoding="utf-8")
+            except OSError:
+                pass
+
     try:
-        # 1. Start the headless Linux host in a persistent session (no secret on argv).
-        init_ops = [
-            "--reset-storage",
-            "--size",
-            f"{width}x{height}",
-            "clock +1000",
-        ]
-        if layout == "phone":
-            init_ops.extend(
-                [
-                    "tap open-settings",
-                    "clock settle",
-                    "tap settings-interface",
-                    "clock settle",
-                    "tap layout-phone",
-                    "back",
-                    "clock settle",
-                ]
-            )
-        proc = _run_agent(app_dir, session, env, init_ops)
+        proc = subprocess.Popen(
+            ops,
+            cwd=app_dir,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        helper = threading.Thread(target=driver_helper, daemon=True)
+        helper.start()
+        try:
+            stdout, stderr = proc.communicate(timeout=90)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+            raise RuntimeError(f"{layout} agent timed out after 90s")
+        helper.join(timeout=5.0)
+
+        if thread_error:
+            raise RuntimeError(sanitize_secrets("; ".join(thread_error), masks))
         if proc.returncode != 0:
-            raise RuntimeError(f"failed to start {layout} session (exit {proc.returncode})")
-
-        # 2. Pair via the local Unix socket, reading the link from the 0600 temp file.
-        wait_for_socket(sock_path)
-        info = parse_pairing_link(secret_path.read_text(encoding="utf-8"))
-        reply = send_control_rpc(sock_path, info.to_control_payload(replace=True))
-        if reply.get("error"):
-            raise RuntimeError(f"live pairing failed: {reply.get('error')}")
-
-        # 3. Wait for live connection + topology sync, then shoot allowlisted sessions screen.
-        wait_ops = [
-            "clock +1000",
-            "clock data",
-            "clock +1500",
-            "clock data",
-            "clock +1500",
-            "clock data",
-            "clock settle",
-            "prefer prefers-color-scheme light",
-            "clock settle",
-            f"screenshot {out_dir / f'{sessions_name}-light.png'}",
-            "prefer prefers-color-scheme dark",
-            "clock settle",
-            f"screenshot {out_dir / f'{sessions_name}-dark.png'}",
-        ]
-        proc = _run_agent(app_dir, session, env, wait_ops)
-        if proc.returncode != 0:
-            raise RuntimeError(f"failed to capture {sessions_name} (exit {proc.returncode})")
-
-        # 4. Open the first live terminal (via control socket ls + open) and shoot terminal screen.
-        ls_reply = send_control_rpc(sock_path, {"ls": True})
-        terminals = ls_reply.get("terminals") or []
-        first_key = None
-        for t in terminals:
-            key = t.get("key") if isinstance(t, dict) else None
-            if key:
-                first_key = key
-                break
-        if first_key:
-            send_control_rpc(sock_path, {"do": {"command": "terminal.open", "args": {"id": first_key}}})
-
-        term_ops = [
-            "clock +1000",
-            "clock data",
-            "clock +1000",
-            "clock data",
-            "clock settle",
-            "prefer prefers-color-scheme light",
-            "clock settle",
-            f"screenshot {out_dir / f'{terminal_name}-light.png'}",
-            "prefer prefers-color-scheme dark",
-            "clock settle",
-            f"screenshot {out_dir / f'{terminal_name}-dark.png'}",
-        ]
-        proc = _run_agent(app_dir, session, env, term_ops)
-        if proc.returncode != 0:
-            raise RuntimeError(f"failed to capture {terminal_name} (exit {proc.returncode})")
+            detail = sanitize_secrets((stderr or stdout or "").strip(), masks)
+            tail = detail[-400:] if len(detail) > 400 else detail
+            raise RuntimeError(f"{layout} agent exited {proc.returncode}: {tail}")
     finally:
-        _run_agent(app_dir, session, env, ["close"])
         shutil.rmtree(app_home, ignore_errors=True)
 
 
@@ -449,7 +512,7 @@ def render_live_summary(
         dims = f"`{c.width}x{c.height}`" if c.width and c.height else "—"
         lines.append(f"| `{c.screen}` | `{c.theme}` | {dims} | {'PASS' if c.ok else 'FAIL'} | {c.reason or 'ok'} |")
     if violations:
-        lines.extend(["", "### Security Allowlist Violations", ""])
+        lines.extend(["", "### Failures & Allowlist Checks", ""])
         for v in violations:
             lines.append(f"- {v}")
     if sheets:
@@ -476,11 +539,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     info: PairingInfo | None = None
+    masks: list[str] = []
     try:
         info = parse_pairing_link(raw_link)
     finally:
         # Always mask the raw link even if parsing failed.
-        emit_github_masks(derive_secret_masks(raw_link, info))
+        masks = derive_secret_masks(raw_link, info)
+        emit_github_masks(masks)
 
     out_dir = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -494,14 +559,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             ("desktop", 1280, 800, "sessions-desktop", "terminal-desktop"),
         ):
             try:
-                capture_live_layout(app_dir, out_dir, secret_path, layout, w, h, sess_name, term_name)
+                capture_live_layout(app_dir, out_dir, secret_path, layout, w, h, sess_name, term_name, masks=masks)
             except Exception as exc:  # noqa: BLE001
-                capture_errors.append(f"{layout}: {exc}")
+                capture_errors.append(sanitize_secrets(f"{layout}: {exc}", masks))
     finally:
         shred_and_remove(secret_path, tmp_dir)
 
     checks, violations = enforce_allowlist_and_validate(out_dir)
-    all_violations = [*violations, *capture_errors]
+    all_violations = [sanitize_secrets(v, masks) for v in (*violations, *capture_errors)]
 
     sheets_dir = out_dir / "contact-sheets"
     sheets: list[Path] = []
@@ -528,13 +593,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         "checks": [dataclasses.asdict(c) for c in checks],
         "violations": all_violations,
     }
-    (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "report.json").write_text(sanitize_secrets(json.dumps(report, indent=2) + "\n", masks), encoding="utf-8")
 
-    summary_md = render_live_summary(checks, all_violations, sheets, artifact_name=args.artifact_name)
+    summary_md = sanitize_secrets(
+        render_live_summary(checks, all_violations, sheets, artifact_name=args.artifact_name),
+        masks,
+    )
     (out_dir / "summary.md").write_text(summary_md, encoding="utf-8")
     if args.summary is not None:
         with args.summary.open("a", encoding="utf-8") as fh:
             fh.write(summary_md)
+
+    if not ok:
+        sys.stderr.write(summary_md)
+        sys.stderr.flush()
 
     return 0 if ok else 1
 
