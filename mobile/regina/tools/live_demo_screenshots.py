@@ -326,18 +326,26 @@ def enforce_allowlist_and_validate(out_dir: Path, allowed: frozenset[str] = ALLO
     return checks, violations
 
 
-def capture_live_layout(
+def _run_live_capture(
     app_dir: Path,
     out_dir: Path,
     secret_path: Path,
-    layout: str,
+    tag: str,
     width: int,
     height: int,
-    sessions_name: str,
-    terminal_name: str,
+    *,
+    switch_to_phone: bool,
+    select_space: bool,
+    sessions_name: str | None = None,
+    terminal_name: str | None = None,
     masks: Sequence[str] = (),
 ) -> None:
-    app_home = out_dir / f".app-home-{layout}"
+    """Run one headless Exact launch, pair over regina-app.sock while desktop==true, and capture shots.
+
+    `controlInbox` only polls while `desktop == true`, so for phone terminal captures we send
+    `space.select` *before* switching to `layout-phone`.
+    """
+    app_home = out_dir / f".app-home-{tag}"
     shutil.rmtree(app_home, ignore_errors=True)
     app_home.mkdir(parents=True, exist_ok=True)
 
@@ -356,10 +364,20 @@ def capture_live_layout(
     sock_path = app_home / "regina-app.sock"
     paired_sig = app_home / "paired.done"
     selected_sig = app_home / "selected.done"
-    sess_light = out_dir / f"{sessions_name}-light.png"
-    sess_dark = out_dir / f"{sessions_name}-dark.png"
-    term_light = out_dir / f"{terminal_name}-light.png"
-    term_dark = out_dir / f"{terminal_name}-dark.png"
+    sess_light = out_dir / f"{sessions_name}-light.png" if sessions_name else None
+    sess_dark = out_dir / f"{sessions_name}-dark.png" if sessions_name else None
+    term_light = out_dir / f"{terminal_name}-light.png" if terminal_name else None
+    term_dark = out_dir / f"{terminal_name}-dark.png" if terminal_name else None
+
+    phone_switch_ops = [
+        "tap open-settings",
+        "clock settle",
+        "tap settings-interface",
+        "clock settle",
+        "tap layout-phone",
+        "back",
+        "clock settle",
+    ]
 
     ops: list[str] = [
         "bun",
@@ -371,46 +389,57 @@ def capture_live_layout(
         "--size",
         f"{width}x{height}",
         "clock +1000",
-        # Keep the app ticking in real time while the helper thread pairs over regina-app.sock
-        # and waits for the live demo server to report online + sessions.
         f"clock +25000 real until {paired_sig}",
     ]
-    if layout == "phone":
-        ops.extend(
-            [
-                "tap open-settings",
-                "clock settle",
-                "tap settings-interface",
-                "clock settle",
-                "tap layout-phone",
-                "back",
-                "clock settle",
-            ]
-        )
-    ops.extend(
-        [
-            "clock +2000 real",
-            "clock settle",
-            "clock data",
-            "prefer prefers-color-scheme light",
-            "clock settle",
-            f"screenshot {sess_light}",
-            "prefer prefers-color-scheme dark",
-            "clock settle",
-            f"screenshot {sess_dark}",
-            # Wait for helper thread to select the first live space (read-only space.select).
-            f"clock +10000 real until {selected_sig}",
-            "clock +3000 real",
-            "clock settle",
-            "clock data",
-            "prefer prefers-color-scheme light",
-            "clock settle",
-            f"screenshot {term_light}",
-            "prefer prefers-color-scheme dark",
-            "clock settle",
-            f"screenshot {term_dark}",
-        ]
-    )
+
+    if switch_to_phone and select_space:
+        # Pair -> select space while desktop==true -> switch to layout-phone -> shoot terminal.
+        ops.extend([f"clock +10000 real until {selected_sig}", "clock +2000 real", "clock settle", "clock data"])
+        ops.extend(phone_switch_ops)
+        ops.extend(["clock +2000 real", "clock settle", "clock data"])
+        if term_light and term_dark:
+            ops.extend(
+                [
+                    "prefer prefers-color-scheme light",
+                    "clock settle",
+                    f"screenshot {term_light}",
+                    "prefer prefers-color-scheme dark",
+                    "clock settle",
+                    f"screenshot {term_dark}",
+                ]
+            )
+    else:
+        if switch_to_phone:
+            ops.extend(phone_switch_ops)
+        if sess_light and sess_dark:
+            ops.extend(
+                [
+                    "clock +2000 real",
+                    "clock settle",
+                    "clock data",
+                    "prefer prefers-color-scheme light",
+                    "clock settle",
+                    f"screenshot {sess_light}",
+                    "prefer prefers-color-scheme dark",
+                    "clock settle",
+                    f"screenshot {sess_dark}",
+                ]
+            )
+        if select_space and term_light and term_dark:
+            ops.extend(
+                [
+                    f"clock +10000 real until {selected_sig}",
+                    "clock +3000 real",
+                    "clock settle",
+                    "clock data",
+                    "prefer prefers-color-scheme light",
+                    "clock settle",
+                    f"screenshot {term_light}",
+                    "prefer prefers-color-scheme dark",
+                    "clock settle",
+                    f"screenshot {term_dark}",
+                ]
+            )
 
     thread_error: list[str] = []
 
@@ -425,7 +454,6 @@ def capture_live_layout(
                 selected_sig.write_text("err\n", encoding="utf-8")
                 return
 
-            # Wait up to 18s for the paired host to connect and publish terminals.
             deadline = time.monotonic() + 18.0
             while time.monotonic() < deadline:
                 try:
@@ -444,15 +472,15 @@ def capture_live_layout(
                 time.sleep(0.5)
             paired_sig.write_text("ok\n", encoding="utf-8")
 
-            # Wait for sessions screenshots to be written before selecting the first live space.
-            shot_deadline = time.monotonic() + 15.0
-            while time.monotonic() < shot_deadline and not sess_dark.is_file():
-                time.sleep(0.25)
-
-            sel_reply = send_control_rpc(sock_path, select_first_space_payload(), timeout_s=6.0)
-            if sel_reply.get("error"):
-                thread_error.append(f"space.select failed: {sel_reply.get('error')}")
-            selected_sig.write_text("ok\n", encoding="utf-8")
+            if select_space:
+                if sess_dark is not None:
+                    shot_deadline = time.monotonic() + 15.0
+                    while time.monotonic() < shot_deadline and not sess_dark.is_file():
+                        time.sleep(0.25)
+                sel_reply = send_control_rpc(sock_path, select_first_space_payload(), timeout_s=6.0)
+                if sel_reply.get("error"):
+                    thread_error.append(f"space.select failed: {sel_reply.get('error')}")
+                selected_sig.write_text("ok\n", encoding="utf-8")
         except Exception as exc:  # noqa: BLE001
             thread_error.append(f"control helper error: {exc}")
             try:
@@ -477,7 +505,7 @@ def capture_live_layout(
         except subprocess.TimeoutExpired:
             proc.kill()
             stdout, stderr = proc.communicate()
-            raise RuntimeError(f"{layout} agent timed out after 90s")
+            raise RuntimeError(f"{tag} agent timed out after 90s")
         helper.join(timeout=5.0)
 
         if thread_error:
@@ -485,9 +513,61 @@ def capture_live_layout(
         if proc.returncode != 0:
             detail = sanitize_secrets((stderr or stdout or "").strip(), masks)
             tail = detail[-400:] if len(detail) > 400 else detail
-            raise RuntimeError(f"{layout} agent exited {proc.returncode}: {tail}")
+            raise RuntimeError(f"{tag} agent exited {proc.returncode}: {tail}")
     finally:
         shutil.rmtree(app_home, ignore_errors=True)
+
+
+def capture_live_layout(
+    app_dir: Path,
+    out_dir: Path,
+    secret_path: Path,
+    layout: str,
+    width: int,
+    height: int,
+    sessions_name: str,
+    terminal_name: str,
+    masks: Sequence[str] = (),
+) -> None:
+    if layout == "phone":
+        _run_live_capture(
+            app_dir,
+            out_dir,
+            secret_path,
+            "phone-sessions",
+            width,
+            height,
+            switch_to_phone=True,
+            select_space=False,
+            sessions_name=sessions_name,
+            masks=masks,
+        )
+        _run_live_capture(
+            app_dir,
+            out_dir,
+            secret_path,
+            "phone-terminal",
+            width,
+            height,
+            switch_to_phone=True,
+            select_space=True,
+            terminal_name=terminal_name,
+            masks=masks,
+        )
+    else:
+        _run_live_capture(
+            app_dir,
+            out_dir,
+            secret_path,
+            "desktop",
+            width,
+            height,
+            switch_to_phone=False,
+            select_space=True,
+            sessions_name=sessions_name,
+            terminal_name=terminal_name,
+            masks=masks,
+        )
 
 
 def render_live_summary(
