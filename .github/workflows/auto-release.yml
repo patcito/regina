@@ -222,6 +222,23 @@ jobs:
           echo "build_macos=${build_macos}" >> "$GITHUB_OUTPUT"
           echo "build_windows=${build_windows}" >> "$GITHUB_OUTPUT"
 
+      - name: Create draft release before dispatching release workflow
+        if: steps.release.outputs.released == 'true'
+        run: |
+          set -euo pipefail
+          tag="${{ steps.release.outputs.tag }}"
+          # Create the draft release here while running under the pushing actor:
+          # release.yml dispatched via GITHUB_TOKEN runs as github-actions[bot],
+          # where POST /repos/.../releases can fail with HTTP 403 even with
+          # contents: write, whereas uploading/editing an existing release succeeds.
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --draft \
+              --target "$tag" \
+              --title "Regina ${tag}" \
+              --notes "Building release assets..."
+          fi
+
       - name: Dispatch release workflow
         if: steps.release.outputs.released == 'true'
         run: |
