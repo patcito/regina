@@ -1,0 +1,472 @@
+name: screenshots
+
+on:
+  pull_request:
+    paths:
+      - 'mobile/**'
+      - 'shared/**'
+      - '.github/workflows/screenshots.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'mobile/**'
+      - 'shared/**'
+      - '.github/workflows/screenshots.yml'
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Screenshot suite to run across the matrix (core or full)'
+        required: false
+        default: 'core'
+        type: choice
+        options:
+          - core
+          - full
+
+permissions:
+  contents: read
+
+concurrency:
+  group: screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  BUN_VERSION: 1.4.4
+  ZIG_VERSION: 0.16.0
+  EXACT_FEEDBACK: '0'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  matrix:
+    name: Screenshot matrix (phone, tablet, iPad, desktop)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Initialize Ghostty submodule
+        run: git submodule update --init --depth 1 shared/vendor/ghostty
+
+      - name: Install Linux build and rendering dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm clang lld pkg-config libudev-dev libinput-dev libdrm-dev libgbm-dev \
+            libwayland-dev libxkbcommon-dev libvulkan-dev \
+            libfontconfig1-dev libfreetype-dev libdbus-1-dev libasound2-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libssl-dev mesa-vulkan-drivers libgl1-mesa-dri \
+            python3-pil zip unzip file
+
+      - name: Unit-test screenshot validators and contact-sheet generator
+        run: python3 -m unittest discover -s mobile/regina/tools -p 'test_*screenshot*.py' -v
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore libghostty-vt host cache
+        id: ghostty_cache
+        uses: actions/cache@v4
+        with:
+          path: mobile/libs/host
+          key: ghostty-host-${{ hashFiles('scripts/build-mobile-libs.sh', 'shared/vendor/ghostty/build.zig', 'shared/vendor/ghostty/build.zig.zon') }}-${{ env.ZIG_VERSION }}
+
+      - name: Build libghostty-vt for Linux host
+        if: steps.ghostty_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ZIG="$(command -v zig)" scripts/build-mobile-libs.sh --target host
+
+      - name: Restore Exact Linux build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            mobile/regina/target
+            ~/.cargo/hermes-lean-sys
+            ~/.bun/install/cache
+          key: exact-linux-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            exact-linux-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-
+            exact-linux-
+
+      - name: Fetch Exact SDK and install its Rust toolchain
+        run: |
+          set -euo pipefail
+          scripts/mobile/fetch-exact --no-install
+          TOOLCHAIN="$(grep -m1 '^channel' mobile/regina/.vendor/exact/rust-toolchain.toml | cut -d'"' -f2)"
+          rustup toolchain list | grep -q "^${TOOLCHAIN}-" || rustup toolchain install "$TOOLCHAIN" --profile minimal
+          scripts/mobile/fetch-exact
+          (cd mobile/regina && bun --no-env-file install --frozen-lockfile)
+
+      - name: Build headless Linux host once
+        id: build_host
+        run: |
+          set -euo pipefail
+          cd mobile/regina
+          bun --no-env-file exact.mjs linux >/dev/null
+          bun --no-env-file exact.mjs linux
+
+      - name: Save Exact Linux build cache
+        uses: actions/cache/save@v4
+        if: always() && steps.build_host.outcome != 'skipped'
+        with:
+          path: |
+            mobile/regina/target
+            ~/.cargo/hermes-lean-sys
+            ~/.bun/install/cache
+          key: exact-linux-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+
+      - name: Run screenshot matrix, validate PNGs, and build contact sheets
+        env:
+          SUITE: ${{ inputs.suite || 'core' }}
+          REGINA_NO_OLD_IMPORT: '1'
+          REGINA_NO_SOUND: '1'
+          REGINA_NO_NOTIFY: '1'
+          REGINA_NO_UPDATE_CHECK: '1'
+          REGINA_NO_OPEN: '1'
+        run: |
+          set -euo pipefail
+          python3 mobile/regina/tools/screenshot_matrix.py \
+            --suite "$SUITE" \
+            --out mobile/regina/.exact/matrix-shots \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --artifact-name regina-screenshots
+
+      - name: Upload screenshots and contact sheets
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regina-screenshots
+          path: mobile/regina/.exact/matrix-shots
+          retention-days: 14
+          if-no-files-found: warn
+
+  live-demo:
+    name: Live demo-server screenshots (allowlisted session/terminal screens)
+    needs: [matrix]
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    environment: review-demo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Initialize Ghostty submodule
+        run: git submodule update --init --depth 1 shared/vendor/ghostty
+
+      - name: Install Linux build and rendering dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm clang lld pkg-config libudev-dev libinput-dev libdrm-dev libgbm-dev \
+            libwayland-dev libxkbcommon-dev libvulkan-dev \
+            libfontconfig1-dev libfreetype-dev libdbus-1-dev libasound2-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libssl-dev mesa-vulkan-drivers libgl1-mesa-dri \
+            python3-pil zip unzip file
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore libghostty-vt host cache
+        id: ghostty_cache
+        uses: actions/cache@v4
+        with:
+          path: mobile/libs/host
+          key: ghostty-host-${{ hashFiles('scripts/build-mobile-libs.sh', 'shared/vendor/ghostty/build.zig', 'shared/vendor/ghostty/build.zig.zon') }}-${{ env.ZIG_VERSION }}
+
+      - name: Build libghostty-vt for Linux host
+        if: steps.ghostty_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ZIG="$(command -v zig)" scripts/build-mobile-libs.sh --target host
+
+      - name: Restore Exact Linux build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            mobile/regina/target
+            ~/.cargo/hermes-lean-sys
+            ~/.bun/install/cache
+          key: exact-linux-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            exact-linux-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-
+            exact-linux-
+
+      - name: Fetch Exact SDK and install its Rust toolchain
+        run: |
+          set -euo pipefail
+          scripts/mobile/fetch-exact --no-install
+          TOOLCHAIN="$(grep -m1 '^channel' mobile/regina/.vendor/exact/rust-toolchain.toml | cut -d'"' -f2)"
+          rustup toolchain list | grep -q "^${TOOLCHAIN}-" || rustup toolchain install "$TOOLCHAIN" --profile minimal
+          scripts/mobile/fetch-exact
+          (cd mobile/regina && bun --no-env-file install --frozen-lockfile)
+
+      - name: Build headless Linux host
+        run: |
+          set -euo pipefail
+          cd mobile/regina
+          bun --no-env-file exact.mjs linux >/dev/null
+          bun --no-env-file exact.mjs linux
+
+      - name: Capture and validate live demo-server screenshots
+        env:
+          REGINA_DEMO_PAIR_LINK: ${{ secrets.REGINA_DEMO_PAIR_LINK }}
+          REGINA_NO_OLD_IMPORT: '1'
+          REGINA_NO_SOUND: '1'
+          REGINA_NO_NOTIFY: '1'
+          REGINA_NO_UPDATE_CHECK: '1'
+          REGINA_NO_OPEN: '1'
+        run: |
+          set -euo pipefail
+          python3 mobile/regina/tools/live_demo_screenshots.py \
+            --out mobile/regina/.exact/live-demo-shots \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --artifact-name regina-live-demo-screenshots
+
+      - name: Upload allowlisted live demo screenshots
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regina-live-demo-screenshots
+          path: mobile/regina/.exact/live-demo-shots
+          retention-days: 14
+          if-no-files-found: ignore
+
+  macos:
+    name: macOS desktop screenshots (1280x800, 1920x1080, 2560x1600)
+    if: github.event_name != 'schedule'
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Initialize Ghostty submodule
+        run: git submodule update --init --depth 1 shared/vendor/ghostty
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: bash 5 and LLVM tools on PATH
+        run: |
+          set -euo pipefail
+          brew list bash >/dev/null 2>&1 || brew install bash
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          for f in llvm llvm@20 llvm@19 llvm@18; do
+            p="$(brew --prefix "$f" 2>/dev/null)/bin"
+            if [ -x "$p/llvm-ar" ]; then echo "LLVM_BIN=$p" >> "$GITHUB_ENV"; exit 0; fi
+          done
+          brew install llvm
+          echo "LLVM_BIN=$(brew --prefix llvm)/bin" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore libghostty-vt macOS cache
+        id: ghostty_cache
+        uses: actions/cache@v4
+        with:
+          path: mobile/libs/macos-arm64
+          key: ghostty-macos-arm64-${{ hashFiles('scripts/build-mobile-libs.sh', 'shared/vendor/ghostty/build.zig', 'shared/vendor/ghostty/build.zig.zon') }}-${{ env.ZIG_VERSION }}
+
+      - name: Build libghostty-vt for macOS
+        if: steps.ghostty_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          PATH="${LLVM_BIN:+$LLVM_BIN:}$PATH" ZIG="$(command -v zig)" scripts/build-mobile-libs.sh --target macos-arm64
+
+      - name: Restore Exact macOS build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            mobile/regina/target
+            ~/.cargo/hermes-lean-sys
+            ~/.bun/install/cache
+          key: exact-macos-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            exact-macos-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-
+            exact-macos-
+
+      - name: Fetch Exact SDK and install its Rust toolchain
+        run: |
+          set -euo pipefail
+          REGINA_NO_SAFEWRAP=1 scripts/mobile/fetch-exact --no-install
+          TOOLCHAIN="$(grep -m1 '^channel' mobile/regina/.vendor/exact/rust-toolchain.toml | cut -d'"' -f2)"
+          rustup toolchain list | grep -q "^${TOOLCHAIN}-" || rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup target add --toolchain "$TOOLCHAIN" aarch64-apple-darwin
+          REGINA_NO_SAFEWRAP=1 scripts/mobile/fetch-exact
+          (cd mobile/regina && bun --no-env-file install --frozen-lockfile)
+
+      - name: Build macOS desktop host
+        id: build_macos
+        run: |
+          set -euo pipefail
+          cd mobile/regina
+          bun --no-env-file exact.mjs mac
+
+      - name: Save Exact macOS build cache
+        uses: actions/cache/save@v4
+        if: always() && steps.build_macos.outcome != 'skipped'
+        with:
+          path: |
+            mobile/regina/target
+            ~/.cargo/hermes-lean-sys
+            ~/.bun/install/cache
+          key: exact-macos-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+
+      - name: Run macOS screenshot matrix, validate PNGs, and build contact sheets
+        env:
+          SUITE: ${{ inputs.suite || 'core' }}
+          REGINA_NO_OLD_IMPORT: '1'
+          REGINA_NO_SOUND: '1'
+          REGINA_NO_NOTIFY: '1'
+          REGINA_NO_UPDATE_CHECK: '1'
+          REGINA_NO_OPEN: '1'
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/pyvenv"
+          "$RUNNER_TEMP/pyvenv/bin/pip" install -q pillow
+          "$RUNNER_TEMP/pyvenv/bin/python" mobile/regina/tools/screenshot_matrix.py \
+            --host macos \
+            --suite "$SUITE" \
+            --out mobile/regina/.exact/matrix-shots-macos \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --artifact-name regina-screenshots-macos
+
+      - name: Upload macOS screenshots and contact sheets
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regina-screenshots-macos
+          path: mobile/regina/.exact/matrix-shots-macos
+          retention-days: 14
+          if-no-files-found: warn
+
+  windows:
+    name: Windows desktop screenshots (1280x800, 1920x1080)
+    if: github.event_name != 'schedule'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Initialize Ghostty submodule and apply MSVC patch
+        run: |
+          set -euo pipefail
+          git submodule update --init --depth 1 shared/vendor/ghostty
+          if ! git -C shared/vendor/ghostty apply --check --reverse "$(pwd)/scripts/windows/ghostty-simdutf-msvc.patch" >/dev/null 2>&1; then
+            git -C shared/vendor/ghostty apply "$(pwd)/scripts/windows/ghostty-simdutf-msvc.patch"
+          fi
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Restore Exact Windows build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            mobile/regina/target
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/hermes-lean-sys
+            ~/.bun/install/cache
+          key: exact-windows2022-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            exact-windows2022-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-
+            exact-windows2022-
+
+      - name: Fetch Exact SDK and install its Rust toolchain
+        run: |
+          set -euo pipefail
+          REGINA_NO_SAFEWRAP=1 scripts/mobile/fetch-exact --no-install
+          TOOLCHAIN="$(grep -m1 '^channel' mobile/regina/.vendor/exact/rust-toolchain.toml | cut -d'"' -f2)"
+          rustup toolchain list | grep -q "^${TOOLCHAIN}-" || rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup target add --toolchain "$TOOLCHAIN" x86_64-pc-windows-msvc
+          REGINA_NO_SAFEWRAP=1 scripts/mobile/fetch-exact
+          (cd mobile/regina && bun --no-env-file install --frozen-lockfile)
+
+      - name: Build Windows desktop host
+        id: build_windows
+        run: |
+          set -euo pipefail
+          cd mobile/regina
+          bun --no-env-file exact.mjs windows
+
+      - name: Save Exact Windows build cache
+        uses: actions/cache/save@v4
+        if: always() && steps.build_windows.outcome != 'skipped'
+        with:
+          path: |
+            mobile/regina/target
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/hermes-lean-sys
+            ~/.bun/install/cache
+          key: exact-windows2022-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
+
+      - name: Run Windows screenshot matrix, validate PNGs, and build contact sheets
+        env:
+          SUITE: ${{ inputs.suite || 'core' }}
+          REGINA_NO_OLD_IMPORT: '1'
+          REGINA_NO_SOUND: '1'
+          REGINA_NO_NOTIFY: '1'
+          REGINA_NO_UPDATE_CHECK: '1'
+          REGINA_NO_OPEN: '1'
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/pyvenv"
+          "$RUNNER_TEMP/pyvenv/Scripts/pip" install -q pillow
+          "$RUNNER_TEMP/pyvenv/Scripts/python" mobile/regina/tools/screenshot_matrix.py \
+            --host windows \
+            --suite "$SUITE" \
+            --out mobile/regina/.exact/matrix-shots-windows \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --artifact-name regina-screenshots-windows
+
+      - name: Upload Windows screenshots and contact sheets
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regina-screenshots-windows
+          path: mobile/regina/.exact/matrix-shots-windows
+          retention-days: 14
+          if-no-files-found: warn
