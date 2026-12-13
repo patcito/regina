@@ -136,7 +136,7 @@ class LiveDemoScreenshotTests(unittest.TestCase):
 
     def test_read_only_space_select_payload_never_creates_terminals(self) -> None:
         payload = lds.select_first_space_payload()
-        self.assertEqual(payload, {"do": {"command": "space.select", "args": {"index": 1}}})
+        self.assertEqual(payload, {"do": "space.select", "args": {"index": 1}})
 
 
 if __name__ == "__main__":

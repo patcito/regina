@@ -297,7 +297,7 @@ def wait_for_socket(sock_path: Path, timeout_s: float = 20.0) -> None:
 
 def select_first_space_payload() -> dict:
     """Read-only control command to display the first live space/terminal without writing."""
-    return {"do": {"command": "space.select", "args": {"index": 1}}}
+    return {"do": "space.select", "args": {"index": 1}}
 
 
 def enforce_allowlist_and_validate(out_dir: Path, allowed: frozenset[str] = ALLOWED_FILENAMES) -> tuple[list[sm.ShotCheck], list[str]]:
