@@ -1,0 +1,50 @@
+--- a/host/apple/sdk.mjs
++++ b/host/apple/sdk.mjs
+@@ -98,7 +98,10 @@
+   }
+ }
+ 
+-/** Distribution metadata describes the SDK actually used. Linux has no Xcode or macOS build to stamp. */
++/** Distribution metadata describes the SDK actually used. On Linux, read the Xcode version and build from
++ *  explicit env vars (XCODE_VERSION/XCODE_BUILD or EXACT_XCODE_VERSION/EXACT_XCODE_BUILD) or xtool's
++ *  cached version.plist so App Store Connect accepts the archive for submission, plus optional
++ *  BuildMachineOSBuild (BUILD_MACHINE_OS_BUILD or EXACT_BUILD_MACHINE_OS_BUILD). */
+ export function distributionToolchain(name, env = process.env, os = process.platform) {
+   const read = (command, args) => {
+     const result = spawnSync(command, args, { env, encoding: 'utf8' });
+@@ -111,6 +114,35 @@
+     const system = JSON.parse(read(...plistCommand(['-convert', 'json', '-o', '-', resolve(sdk.sdk, 'System/Library/CoreServices/SystemVersion.plist')])));
+     version = sdk.version; build = system.ProductBuildVersion;
+     if (typeof build !== 'string' || !build) throw new Error(`host/apple: ${name} SDK has no ProductBuildVersion`);
++    let xcodeVersion = env.XCODE_VERSION || env.EXACT_XCODE_VERSION || '';
++    let xcodeBuild = env.XCODE_BUILD || env.EXACT_XCODE_BUILD || '';
++    if (!xcodeVersion || !xcodeBuild) {
++      const home = env.HOME || '';
++      const xtoolCache = home ? resolve(home, '.cache/xtool') : '';
++      const candidates = [
++        resolve(sdk.root, 'Xcode.app/Contents/version.plist'),
++        resolve(sdk.root, 'version.plist'),
++        ...(xtoolCache && existsSync(xtoolCache)
++          ? readdirSync(xtoolCache).filter(f => /^darwin-.*\.xtoolsdk\.version\.plist$/.test(f)).sort().map(f => resolve(xtoolCache, f))
++          : []),
++      ];
++      for (const candidate of candidates) {
++        if (!existsSync(candidate)) continue;
++        try {
++          const xv = JSON.parse(read(...plistCommand(['-convert', 'json', '-o', '-', candidate])));
++          if (!xcodeVersion && typeof xv.CFBundleShortVersionString === 'string') xcodeVersion = xv.CFBundleShortVersionString;
++          if (!xcodeBuild && typeof xv.ProductBuildVersion === 'string') xcodeBuild = xv.ProductBuildVersion;
++          if (xcodeVersion && xcodeBuild) break;
++        } catch {}
++      }
++    }
++    if (xcodeVersion) {
++      const [major, minor = '0', patch = '0'] = (/(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(xcodeVersion) ?? []).slice(1);
++      if (major) native.DTXcode = `${major.padStart(2, '0')}${minor}${patch}`;
++    }
++    if (xcodeBuild) native.DTXcodeBuild = xcodeBuild;
++    const macosBuild = env.BUILD_MACHINE_OS_BUILD || env.EXACT_BUILD_MACHINE_OS_BUILD || '';
++    if (macosBuild) native.BuildMachineOSBuild = macosBuild;
+   } else {
+     const xcode = read('xcodebuild', ['-version']);
+     const [major, minor = '0', patch = '0'] = (/Xcode (\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(xcode) ?? []).slice(1);
