@@ -122,6 +122,22 @@ class LiveDemoScreenshotTests(unittest.TestCase):
             self.assertNotIn(SAMPLE_TOKEN, md)
             self.assertNotIn(SAMPLE_PIN, md)
 
+    def test_sanitize_secrets_scrubs_all_sensitive_values_before_stderr(self) -> None:
+        info = lds.parse_pairing_link(SAMPLE_LINK)
+        masks = lds.derive_secret_masks(SAMPLE_LINK, info)
+        noisy = (
+            f"failed link={SAMPLE_LINK} tok={SAMPLE_TOKEN} "
+            f"pin={SAMPLE_PIN} host=100.64.0.9:4433 id=core-demo-1"
+        )
+        sanitized = lds.sanitize_secrets(noisy, masks)
+        for secret in (SAMPLE_LINK, SAMPLE_TOKEN, SAMPLE_PIN, "100.64.0.9", "core-demo-1"):
+            self.assertNotIn(secret, sanitized)
+        self.assertIn("[REDACTED]", sanitized)
+
+    def test_read_only_space_select_payload_never_creates_terminals(self) -> None:
+        payload = lds.select_first_space_payload()
+        self.assertEqual(payload, {"do": {"command": "space.select", "args": {"index": 1}}})
+
 
 if __name__ == "__main__":
     unittest.main()
