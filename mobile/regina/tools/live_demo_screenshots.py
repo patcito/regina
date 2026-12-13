@@ -286,11 +286,13 @@ def send_control_rpc(sock_path: Path, payload: dict, timeout_s: float = 10.0) ->
     return json.loads(raw.splitlines()[0])
 
 
-def wait_for_socket(sock_path: Path, timeout_s: float = 20.0) -> None:
+def wait_for_socket(sock_path: Path, timeout_s: float = 20.0, proc: subprocess.Popen | None = None) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if sock_path.exists():
             return
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"agent exited early (code {proc.returncode}) before binding control socket")
         time.sleep(0.15)
     raise TimeoutError(f"control socket did not appear within {timeout_s:.0f}s")
 
@@ -385,6 +387,8 @@ def _run_live_capture(
         "exact.mjs",
         "agent",
         "linux",
+        "--storage",
+        f"live-{tag}",
         "--reset-storage",
         "--size",
         f"{width}x{height}",
@@ -443,9 +447,9 @@ def _run_live_capture(
 
     thread_error: list[str] = []
 
-    def driver_helper() -> None:
+    def driver_helper(proc: subprocess.Popen) -> None:
         try:
-            wait_for_socket(sock_path, timeout_s=20.0)
+            wait_for_socket(sock_path, timeout_s=20.0, proc=proc)
             info = parse_pairing_link(secret_path.read_text(encoding="utf-8"))
             reply = send_control_rpc(sock_path, info.to_control_payload(replace=True), timeout_s=10.0)
             if reply.get("error"):
@@ -498,7 +502,7 @@ def _run_live_capture(
             stderr=subprocess.PIPE,
             text=True,
         )
-        helper = threading.Thread(target=driver_helper, daemon=True)
+        helper = threading.Thread(target=driver_helper, args=(proc,), daemon=True)
         helper.start()
         try:
             stdout, stderr = proc.communicate(timeout=90)
@@ -508,12 +512,12 @@ def _run_live_capture(
             raise RuntimeError(f"{tag} agent timed out after 90s")
         helper.join(timeout=5.0)
 
-        if thread_error:
-            raise RuntimeError(sanitize_secrets("; ".join(thread_error), masks))
         if proc.returncode != 0:
             detail = sanitize_secrets((stderr or stdout or "").strip(), masks)
             tail = detail[-400:] if len(detail) > 400 else detail
             raise RuntimeError(f"{tag} agent exited {proc.returncode}: {tail}")
+        if thread_error:
+            raise RuntimeError(sanitize_secrets("; ".join(thread_error), masks))
     finally:
         shutil.rmtree(app_home, ignore_errors=True)
 
