@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Verifies a locally signed Regina Android release APK and uploads it
+# (plus its .sha256 checksum file) to the matching GitHub Release.
+#
+#   scripts/mobile/upload-github-apk 0.1.54
+#   scripts/mobile/upload-github-apk 0.1.54 /path/to/signed.apk
+#   scripts/mobile/upload-github-apk 0.1.54 --dry-run
+#
+# Output assets uploaded to tag v<version>:
+#   regina-<version>-android.apk
+#   regina-<version>-android.apk.sha256
+#
+# Environment:
+#   GH_REPO                             target repo (default: patcito/regina)
+#   APKSIGNER                           path to apksigner (auto-detected if unset)
+#   AAPT2                               path to aapt2 (auto-detected if unset)
+#   REGINA_ANDROID_EXPECTED_CERT_SHA256 optional expected SHA-256 cert digest
+#                                       (hex, with or without colons)
+#
+# Never stores or prints keystore credentials; signing happens locally via
+# scripts/mobile/build-native android (using ~/.local/share/regina/android-local.keystore
+# or your configured local keystore).
+set -euo pipefail
+
+die() { echo "upload-github-apk: error: $*" >&2; exit 1; }
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+
+VERSION=""
+APK=""
+REPO="${GH_REPO:-patcito/regina}"
+DRY_RUN=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --repo) [ "$#" -ge 2 ] || die "--repo needs owner/repo"; REPO="$2"; shift 2 ;;
+    --repo=*) REPO="${1#*=}"; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "unknown option: $1" ;;
+    *)
+      if [ -z "$VERSION" ]; then
+        VERSION="${1#v}"
+      elif [ -z "$APK" ]; then
+        APK="$1"
+      else
+        die "unexpected argument: $1"
+      fi
+      shift
+      ;;
+  esac
+done
+
+[ -n "$VERSION" ] || { usage >&2; die "version is required (e.g. 0.1.54)"; }
+printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || die "version must be X.Y.Z (got: $VERSION)"
+TAG="v${VERSION}"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+
+if [ -z "$APK" ]; then
+  APK="$(ls -1t "${ROOT}/mobile/dist/android/regina-${VERSION}-"*.apk 2>/dev/null | head -n 1 || true)"
+fi
+[ -n "$APK" ] && [ -f "$APK" ] || die "signed APK not found; build with EXACT_VERSION=${VERSION} scripts/mobile/build-native android --abis arm64-v8a,x86_64 or pass the APK path"
+APK="$(cd "$(dirname "$APK")" && pwd)/$(basename "$APK")"
+
+find_android_tool() {
+  local name="$1" env_val="$2" found=""
+  if [ -n "$env_val" ] && [ -x "$env_val" ]; then
+    printf '%s\n' "$env_val"; return 0
+  fi
+  if command -v "$name" >/dev/null 2>&1; then
+    command -v "$name"; return 0
+  fi
+  local sdk_dir
+  for sdk_dir in "${REGINA_ANDROID_HOME:-}" "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/exact-orbit-sdk" /usr/local/lib/android-sdk; do
+    [ -n "$sdk_dir" ] && [ -d "$sdk_dir/build-tools" ] || continue
+    found="$(ls -1 "$sdk_dir"/build-tools/*/"$name" 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [ -n "$found" ] && [ -x "$found" ]; then
+      printf '%s\n' "$found"; return 0
+    fi
+  done
+  return 1
+}
+
+APKSIGNER_BIN="$(find_android_tool apksigner "${APKSIGNER:-}")" || die "apksigner not found (set APKSIGNER or ANDROID_HOME)"
+AAPT2_BIN="$(find_android_tool aapt2 "${AAPT2:-}" || true)"
+
+echo "==> Verifying signature with ${APKSIGNER_BIN}"
+cert_out="$("$APKSIGNER_BIN" verify --print-certs "$APK")"
+printf '%s\n' "$cert_out"
+
+raw_sha="$(printf '%s\n' "$cert_out" | sed -n 's/^.*certificate SHA-256 digest: *\([0-9a-fA-F]\{64\}\)$/\1/p' | head -n 1)"
+[ -n "$raw_sha" ] || die "could not parse Signer #1 SHA-256 digest from apksigner output"
+colon_sha="$(printf '%s' "$raw_sha" | tr '[:lower:]' '[:upper:]' | sed 's/../&:/g; s/:$//')"
+echo "==> Signing certificate SHA-256: ${colon_sha}"
+
+if [ -n "${REGINA_ANDROID_EXPECTED_CERT_SHA256:-}" ]; then
+  want_raw="$(printf '%s' "$REGINA_ANDROID_EXPECTED_CERT_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+  got_raw="$(printf '%s' "$raw_sha" | tr '[:upper:]' '[:lower:]')"
+  [ "$got_raw" = "$want_raw" ] || die "certificate SHA-256 mismatch: got ${got_raw}, expected ${want_raw}"
+fi
+
+if [ -n "$AAPT2_BIN" ]; then
+  ver_name="$("$AAPT2_BIN" dump badging "$APK" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+  [ "$ver_name" = "$VERSION" ] || die "APK versionName is '${ver_name}', expected '${VERSION}'"
+  echo "==> Verified versionName=${ver_name}"
+fi
+
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/regina-gh-apk.XXXXXX")"
+trap 'rm -rf -- "$STAGE"' EXIT
+
+ASSET_NAME="regina-${VERSION}-android.apk"
+SUM_NAME="${ASSET_NAME}.sha256"
+cp -f "$APK" "${STAGE}/${ASSET_NAME}"
+(
+  cd "$STAGE"
+  sha256sum "$ASSET_NAME" > "$SUM_NAME"
+  sha256sum -c "$SUM_NAME"
+  cat "$SUM_NAME"
+)
+
+if [ "$DRY_RUN" = 1 ]; then
+  echo "dry-run: gh release upload ${TAG} ${ASSET_NAME} ${SUM_NAME} --repo ${REPO} --clobber"
+  exit 0
+fi
+
+command -v gh >/dev/null 2>&1 || die "gh CLI is required"
+echo "==> Uploading ${ASSET_NAME} and ${SUM_NAME} to ${REPO} release ${TAG}"
+gh release upload "$TAG" "${STAGE}/${ASSET_NAME}" "${STAGE}/${SUM_NAME}" --repo "$REPO" --clobber
+echo "==> Done: https://github.com/${REPO}/releases/tag/${TAG}"

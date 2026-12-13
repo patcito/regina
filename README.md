@@ -66,7 +66,22 @@ Or download the Windows core and desktop installers directly from [GitHub Releas
 
 ### Android & iOS
 
-Install a signed mobile build (see [mobile/README.md](mobile/README.md)), or compile and sideload Regina onto an iPhone from source using the [iOS Install Agent Skill](https://patcito.github.io/regina/docs/regina-ios-install/SKILL.md), then pair your phone to any running core with `rgn pair`.
+- **Android (APK sideload):** [Download the APK](https://github.com/patcito/regina/releases/latest) (`regina-<version>-android.apk` and `regina-<version>-android.apk.sha256`). Verify the file checksum and signing certificate before installing:
+
+  ```bash
+  sha256sum -c regina-<version>-android.apk.sha256
+  apksigner verify --print-certs regina-<version>-android.apk
+  ```
+
+  Expected SHA-256 signing certificate fingerprint:
+
+  ```text
+  37:49:B7:6D:F2:38:25:10:E3:BE:EA:3D:28:D0:EE:3B:F6:6D:2A:E9:37:00:72:95:A1:D5:A2:FE:D2:0E:9E:F6
+  ```
+
+  Play Store and GitHub builds are signed with different keys, so pick one source (switching requires uninstalling and pairing again).
+
+- **iOS:** Install a signed build (see [mobile/README.md](mobile/README.md)), or compile and sideload Regina onto an iPhone from source using the [iOS Install Agent Skill](https://patcito.github.io/regina/docs/regina-ios-install/SKILL.md), then pair your phone to any running core with `rgn pair`.
 
 ## Quick Start
 
