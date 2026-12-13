@@ -179,6 +179,10 @@ if [ "$PLATFORM" = ios ] && [ -n "${EXACT_APPLE_SDK:-}" ] && [ -z "${REGINA_NO_S
     mkdir -p "$MOBILE/.build"
     cp -al "$EXACT_APPLE_SDK" "$staged" 2>/dev/null || { rm -rf -- "$staged"; cp -a "$EXACT_APPLE_SDK" "$staged"; }
   fi
+  if [ ! -f "$staged/version.plist" ]; then
+    xtool_vp="$(ls -1 "$HOME"/.cache/xtool/darwin-*.xtoolsdk.version.plist 2>/dev/null | sort | tail -n 1 || true)"
+    [ -z "$xtool_vp" ] || cp -f "$xtool_vp" "$staged/version.plist"
+  fi
   EXACT_APPLE_SDK="$staged"
 fi
 # Exact signs the device build ad hoc with rcodesign (EXACT_APPLE_CODESIGN).
@@ -205,7 +209,9 @@ set +e
 in_mobile EXACT_FEEDBACK EXACT_UPDATE_TRUST EXACT_VERSION EXACT_BUILD_NUMBER REGINA_GIT_SHA \
   ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME JAVA_HOME \
   EXACT_KEYSTORE EXACT_KEYSTORE_PASSWORD EXACT_KEY_ALIAS EXACT_KEY_PASSWORD \
-  EXACT_APPLE_SDK EXACT_APPLE_CODESIGN -- \
+  EXACT_APPLE_SDK EXACT_APPLE_CODESIGN \
+  XCODE_VERSION XCODE_BUILD BUILD_MACHINE_OS_BUILD \
+  EXACT_XCODE_VERSION EXACT_XCODE_BUILD EXACT_BUILD_MACHINE_OS_BUILD -- \
   bun --no-env-file regina/exact.mjs "${exact_args[@]}" >"$log.json" 2>"$log"
 status=$?
 set -e

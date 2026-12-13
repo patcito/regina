@@ -78,13 +78,17 @@ app_of() { # <unzipped dir> -> Payload/<App>.app
 }
 
 bundle_id_of() { # <App>.app -> CFBundleIdentifier (XML or binary Info.plist)
-  local plist="$1/Info.plist" id
+  local plist="$1/Info.plist" id=""
   [ -f "$plist" ] || die "$plist is missing"
-  if head -c 6 "$plist" | grep -q bplist; then
-    # A binary plist: ask rcodesign, which reads bundles natively.
-    id="$("$RCODESIGN" print-signature-info "$1" 2>/dev/null | sed -n 's/.*identifier: *\([A-Za-z0-9.-]*\).*/\1/p' | head -1)"
-  else
-    id="$(plist_string "$plist" CFBundleIdentifier)"
+  if command -v python3 >/dev/null 2>&1; then
+    id="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get("CFBundleIdentifier",""))' "$plist" 2>/dev/null || true)"
+  fi
+  if [ -z "$id" ]; then
+    if head -c 6 "$plist" | grep -q bplist; then
+      id="$("$RCODESIGN" print-signature-info "$1" 2>/dev/null | sed -n 's/.*identifier: *\([A-Za-z0-9.-]*\).*/\1/p' | tail -1)"
+    else
+      id="$(plist_string "$plist" CFBundleIdentifier)"
+    fi
   fi
   [ -n "$id" ] || die "cannot read CFBundleIdentifier from $plist"
   printf '%s\n' "$id"
@@ -156,7 +160,8 @@ if [ "$DRY_RUN" = 1 ]; then
 dry-run: unzip $IPA
 dry-run: copy \$REGINA_IOS_PROFILE to Payload/<App>.app/embedded.mobileprovision
 dry-run: entitlements from ${REGINA_IOS_ENTITLEMENTS:-the Entitlements dictionary of the profile}
-dry-run: $RCODESIGN sign --config-file /dev/null --timestamp-url none --p12-file \$REGINA_IOS_P12 --p12-password-file \$REGINA_IOS_P12_PASSWORD_FILE --entitlements-xml-file main:<entitlements> Payload/<App>.app
+dry-run: sign nested Frameworks/*.framework without app entitlements
+dry-run: $RCODESIGN sign --config-file /dev/null --timestamp-url none --p12-file \$REGINA_IOS_P12 --p12-password-file \$REGINA_IOS_P12_PASSWORD_FILE --entitlements-xml-file <entitlements> Payload/<App>.app
 dry-run: zip -qry -X $OUT Payload
 dry-run: verify $OUT
 STEPS
@@ -188,9 +193,19 @@ fi
 
 cp -f "$REGINA_IOS_PROFILE" "$APP/embedded.mobileprovision"
 note "signing $APP_NAME.app ($BUNDLE_ID)"
+# Sign nested frameworks first without app entitlements, then sign the main
+# app bundle with --entitlements-xml-file (rcodesign applies an unscoped
+# entitlements file only to the main bundle executable, whereas `main:` fails
+# to attach Entitlements (5) to the app binary).
+for fw in "$APP/Frameworks/"*.framework; do
+  [ -d "$fw" ] || continue
+  "$RCODESIGN" sign --config-file /dev/null --timestamp-url none \
+    --p12-file "$REGINA_IOS_P12" --p12-password-file "$REGINA_IOS_P12_PASSWORD_FILE" \
+    "$fw"
+done
 (cd "$WORK/ipa" && "$RCODESIGN" sign --config-file /dev/null --timestamp-url none \
   --p12-file "$REGINA_IOS_P12" --p12-password-file "$REGINA_IOS_P12_PASSWORD_FILE" \
-  --entitlements-xml-file "main:$ENTITLEMENTS" "Payload/$APP_NAME.app")
+  --entitlements-xml-file "$ENTITLEMENTS" "Payload/$APP_NAME.app")
 rm -f "$OUT"
 (cd "$WORK/ipa" && zip -qry -X "$OUT" Payload)
 
