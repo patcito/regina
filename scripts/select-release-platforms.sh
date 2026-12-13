@@ -181,7 +181,7 @@ for path in "${files[@]}"; do
 
   # Mobile-only paths (Android/iOS only; do not cut desktop/server releases)
   case "$lower" in
-    mobile/patches/*ios*|mobile/patches/*android*|mobile/regina/assets/*|mobile/regina/tools/*|mobile/regina/gradle.lockfile|mobile/regina/gradle-verification.xml|scripts/gen-icons.sh|scripts/mobile/sign-ios|scripts/mobile/build-native|scripts/mobile/upload)
+    mobile/patches/*ios*|mobile/patches/*android*|mobile/regina/assets/*|mobile/regina/tools/*|mobile/regina/gradle.lockfile|mobile/regina/gradle-verification.xml|scripts/gen-icons.sh|scripts/mobile/sign-ios|scripts/mobile/build-native|scripts/mobile/upload|scripts/mobile/upload-github-apk)
       matched_mobile_only=1
       continue
       ;;
