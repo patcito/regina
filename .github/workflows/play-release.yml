@@ -1,0 +1,112 @@
+# Keyless Google Play production release workflow for Regina (com.patcito.regina).
+#
+# Publishes the signed .aab asset attached to a GitHub Release to the Google
+# Play production track (full rollout, status: completed) using Google Cloud
+# Workload Identity Federation — no service account JSON key is stored in GitHub.
+#
+# Prerequisites in repository settings:
+#   - Environment `play-release` (recommended: restrict deployment branches/tags to `v*`)
+#   - Repository variables:
+#       PLAY_WIF_PROVIDER     projects/<num>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
+#       PLAY_SERVICE_ACCOUNT  <sa-name>@<project>.iam.gserviceaccount.com
+name: play-release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish to Google Play production (e.g. v0.1.56)'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: regina-play-release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish-play:
+    name: publish .aab to Google Play production
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: play-release
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'release' &&
+        !github.event.release.draft &&
+        !github.event.release.prerelease &&
+        startsWith(github.event.release.tag_name, 'v')
+      )
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate release tag and download .aab + SHA256SUMS
+        id: download
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "error: invalid release tag: ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+
+          mkdir -p release-assets
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' > asset-names.txt
+
+          mapfile -t aabs < <(grep -E '\.aab$' asset-names.txt || true)
+          if [ "${#aabs[@]}" -ne 1 ]; then
+            echo "error: expected exactly 1 .aab asset on release ${RELEASE_TAG}, found ${#aabs[@]}" >&2
+            cat asset-names.txt >&2
+            exit 1
+          fi
+
+          sums_asset=""
+          if grep -qx 'SHA256SUMS' asset-names.txt; then
+            sums_asset="SHA256SUMS"
+          elif grep -qx 'SHA256SUMS.txt' asset-names.txt; then
+            sums_asset="SHA256SUMS.txt"
+          else
+            echo "error: neither SHA256SUMS nor SHA256SUMS.txt found on release ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+
+          gh release download "$RELEASE_TAG" \
+            --pattern "${aabs[0]}" \
+            --pattern "$sums_asset" \
+            --dir release-assets \
+            --clobber
+
+          # Fail closed before authenticating to Google Cloud / Play.
+          python3 scripts/play-publish.py \
+            --tag "$RELEASE_TAG" \
+            --assets-dir release-assets \
+            --verify-only
+
+      - name: Authenticate to Google Cloud via Workload Identity Federation
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.PLAY_WIF_PROVIDER }}
+          service_account: ${{ vars.PLAY_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/androidpublisher
+
+      - name: Publish verified .aab to Google Play production
+        env:
+          GOOGLE_OAUTH_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/play-publish.py \
+            --tag "$RELEASE_TAG" \
+            --assets-dir release-assets
