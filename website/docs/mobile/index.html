@@ -23,11 +23,12 @@
       <div class="docs-content">
         <section id="install">
           <h2>Install Regina for Android or iOS</h2>
-          <p><strong>Android:</strong> <a href="https://github.com/patcito/regina/releases/latest">Download the APK</a> (<code>regina-&lt;version&gt;-android.apk</code> and <code>regina-&lt;version&gt;-android.apk.sha256</code>) from GitHub Releases. Verify the SHA-256 checksum and signing certificate before installing:</p>
+          <p><strong>Android (Google Play):</strong> Install Regina directly from <a href="https://play.google.com/store/apps/details?id=com.patcito.regina">Google Play</a> for automatic updates.</p>
+          <p><strong>Android (GitHub APK sideload):</strong> Alternatively, <a href="https://github.com/patcito/regina/releases/latest">download the APK</a> (<code>regina-&lt;version&gt;-android.apk</code> and <code>regina-&lt;version&gt;-android.apk.sha256</code>) from GitHub Releases. Verify the SHA-256 checksum and signing certificate before installing:</p>
           <pre><code>sha256sum -c regina-&lt;version&gt;-android.apk.sha256
 apksigner verify --print-certs regina-&lt;version&gt;-android.apk</code></pre>
-          <p>Expected SHA-256 signing certificate fingerprint: <code>37:49:B7:6D:F2:38:25:10:E3:BE:EA:3D:28:D0:EE:3B:F6:6D:2A:E9:37:00:72:95:A1:D5:A2:FE:D2:0E:9E:F6</code>.</p>
-          <p>Play Store and GitHub builds are signed with different keys, so pick one source (switching requires uninstalling and pairing again).</p>
+          <p>Expected SHA-256 signing certificate fingerprint for the GitHub release APK: <code>37:49:B7:6D:F2:38:25:10:E3:BE:EA:3D:28:D0:EE:3B:F6:6D:2A:E9:37:00:72:95:A1:D5:A2:FE:D2:0E:9E:F6</code>.</p>
+          <p><strong>Signing keys &amp; updates:</strong> Google Play copies are signed with Google’s app signing key (<code>87:E4:07:43…8B:36</code>), whereas the GitHub release APK is signed with Regina’s own key (<code>37:49:B7:6D…9E:F6</code>). Because Android requires matching signing keys for in-place updates, one cannot update the other: pick one source, as switching between Google Play and the GitHub APK requires uninstalling first and pairing again.</p>
           <p><strong>iOS:</strong> Install the signed app from your distribution channel, see the <a href="https://github.com/patcito/regina/blob/main/mobile/README.md#releasing-the-mobile-apps">mobile build guide</a>, or use the <a href="../regina-ios-install/SKILL.md">iOS install agent skill</a> to compile, sign, and sideload Regina onto an iPhone from source.</p>
           <p>Register the phone and core host on the same <a href="../network/">Tailscale or Headscale network</a>, then connect the VPN on the phone. For LAN use, the phone still needs a route to the private address where the core listens.</p>
         </section>
