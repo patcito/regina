@@ -173,7 +173,7 @@ for path in "${files[@]}"; do
 
   # Ignored non-release paths (docs, website, markdown, CI tests/helpers)
   case "$path" in
-    docs/*|website/*|verification/*|*.md|*/*.md|.github/workflows/*|scripts/check-website.py|scripts/test-auto-release.sh|scripts/next-release-version.sh|scripts/select-release-platforms.sh)
+    docs/*|website/*|verification/*|*.md|*/*.md|.github/workflows/*|scripts/check-website.py|scripts/test-auto-release.sh|scripts/next-release-version.sh|scripts/select-release-platforms.sh|scripts/play-publish.py|scripts/test-play-publish.py)
       matched_ignored=1
       continue
       ;;
