@@ -2190,6 +2190,7 @@ fn terminal_source(source: &str, args: &[Value], live: bool) -> Option<Result<Va
                 return Some(Err(DataError::DeferredAtBake {
                     message: "a terminal's frame is answered on the device, never baked".into(),
                     warning: false,
+                    fact: false,
                 }));
             }
             arg_text(args, 0, source).and_then(|k| terminal::frame(&k).map(|v| term_frame(v, None)).map_err(unavailable))
@@ -3031,7 +3032,10 @@ impl Regina {
             // none there, and Paste did nothing (the long-press menu's Paste on Android).
             let text_first = args.get(1).and_then(Value::as_str) == Some("text");
             self.clip_job = Some((key, text_first));
-            return Ok(Answer::Later(modules::clipboard::read()));
+            return Ok(Answer::Later(
+                modules::clipboard::read(&modules::clipboard::ReadOptions::default())
+                    .map_err(|e| DataError::Unavailable(e.to_string()))?,
+            ));
         }
         if source == "terminalDrop" {
             let handles = arg_text(args, 1, source)?;
@@ -3227,6 +3231,7 @@ impl DataSource for Regina {
             return Err(DataError::DeferredAtBake {
                 message: "the previous version's settings are read on this computer".into(),
                 warning: false,
+                fact: false,
             });
         }
         // A live source asked without a host (the bake, a unit test): not ready.
@@ -3417,6 +3422,7 @@ fn engine() -> Result<Value, DataError> {
         return Err(DataError::DeferredAtBake {
             message: "the engine check runs on the device".into(),
             warning: false,
+            fact: false,
         });
     }
     Ok(Value::str(&match regina_vt::proof_of_life(48, 12) {
