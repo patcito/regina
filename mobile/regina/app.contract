@@ -1254,7 +1254,7 @@ component Regina
   resource sysApp = systemAppearance(now) when desktop and now > 0 as shape string else empty()
   resource themeList = themes() as shape Theme[] else empty()
   // The monospace families installed here (fontconfig), for Settings > Terminal > Font.
-  resource fontChoices = fontFamilies(now, fontFamily) when desktop and now > 0 as shape string[] else empty()
+  resource fontChoices = fontFamilies(now, fontFamily) when desktop and onPage == "terminal" and now > 0 as shape string[] else empty()
   // The files of themes/ in the app's folder, after the built-in ones.
   resource themeExtra = themeFiles(now) when desktop and now > 0 as shape Theme[] else empty()
   // The whole app's colours follow the theme of Settings > Themes (the light/dark pair's when one is set): a light

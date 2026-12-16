@@ -144,6 +144,19 @@ impl Link for CoreLink {
     fn focus(&mut self, _focused: bool) {}
 }
 
+/// Encoded frame cached on [`Entry`] for a given [`TerminalSession::generation`], so
+/// repeated `terminalFrame` / `paneFrames` queries while the terminal is unchanged do not
+/// re-walk libghostty's cell grid or re-encode the frame on the UI thread.
+struct CachedFrame {
+    generation: u64,
+    cols: u16,
+    rows: u16,
+    encoded: String,
+    selection: String,
+    modes: u32,
+    shown: usize,
+}
+
 struct Entry {
     session: TerminalSession<BoxedLink>,
     conn: Conn,
@@ -169,6 +182,8 @@ struct Entry {
     epoch: u64,
     /// The last input [`path_queries`] saw, and the view's time at the first tick that saw it.
     typed: Option<(Instant, f64)>,
+    /// Last encoded frame for `session.generation()`.
+    cached: Option<CachedFrame>,
 }
 
 /// A `Loopback` behind the session's boxed link, its output read back after each call.
@@ -389,7 +404,7 @@ pub fn attach_on(key: &str, cols: u16, rows: u16, link: BoxedLink, tag: u64) -> 
     session.set_background(true);
     apply_trace(&mut session, &r.behaviour.trace);
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true, pending_copy: None, pending_browse: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Remote(tag), size: (cols, rows), reported: true, pending_copy: None, pending_browse: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None, cached: None });
     Ok(())
 }
 
@@ -440,7 +455,7 @@ pub fn mirror(key: &str, cols: u16, rows: u16) -> Result<(), String> {
     let link: BoxedLink = Box::new(CoreLink(sent.clone()));
     let session = TerminalSession::new(cols, rows, link, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() }, size: (cols, rows), reported: true, pending_copy: None, pending_browse: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Core { sent, painted: Vec::new() }, size: (cols, rows), reported: true, pending_copy: None, pending_browse: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None, cached: None });
     Ok(())
 }
 
@@ -662,7 +677,7 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         let mut session = TerminalSession::new(80, 24, link, settings).map_err(|e| e.to_string())?;
         session.ingest(StreamEvent::Data(Loopback::greeting()), Instant::now());
         r.previews.insert(key.to_string(), lb);
-        r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Preview, size: (80, 24), reported: false, pending_copy: None, pending_browse: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
+        r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Preview, size: (80, 24), reported: false, pending_copy: None, pending_browse: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None, cached: None });
     }
     let preview = r.previews.get(key).cloned();
     let entry = r.sessions.get_mut(key).unwrap();
@@ -693,24 +708,46 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
             String::new()
         }
     };
-    let frame = s.frame();
-    entry.size = (frame.cols, frame.rows);
+    let generation = s.generation();
+    let cached = match entry.cached.as_ref() {
+        Some(c) if c.generation == generation => c,
+        _ => {
+            let frame = s.frame();
+            let shown = if started.is_some() {
+                frame.cells.iter().filter(|c| !c.text.trim().is_empty()).count()
+            } else {
+                0
+            };
+            entry.cached = Some(CachedFrame {
+                generation,
+                cols: frame.cols,
+                rows: frame.rows,
+                encoded: frame.encode(),
+                selection: frame.selection_text,
+                modes: frame.modes,
+                shown,
+            });
+            entry.cached.as_ref().expect("just inserted")
+        }
+    };
+    entry.size = (cached.cols, cached.rows);
+    let mode = |bit: u32| cached.modes & bit != 0;
     let view = View {
-        frame: frame.encode(),
+        frame: cached.encoded.clone(),
         title: s.title().to_string(),
-        selection: frame.selection_text.clone(),
+        selection: cached.selection.clone(),
         ended: match (s.ended(), s.offline()) {
             (Some(why), _) => why.to_string(),
             (None, true) => "offline".into(),
             _ => String::new(),
         },
-        ctrl: frame.mode(modes::CTRL),
-        alt: frame.mode(modes::ALT),
-        shift: frame.mode(modes::SHIFT),
-        shift_lock: frame.mode(modes::SHIFT_LOCKED),
-        predicting: frame.mode(modes::PREDICTING),
+        ctrl: mode(modes::CTRL),
+        alt: mode(modes::ALT),
+        shift: mode(modes::SHIFT),
+        shift_lock: mode(modes::SHIFT_LOCKED),
+        predicting: mode(modes::PREDICTING),
         preview: matches!(entry.conn, Conn::Preview),
-        generation: s.generation() as f64,
+        generation: generation as f64,
         reset: s.field_reset().unwrap_or_default(),
         restock: s.field_restock().unwrap_or_default(),
         copy: copy_pending,
@@ -723,13 +760,13 @@ fn with<T>(key: &str, f: impl FnOnce(&mut TerminalSession<BoxedLink>, Instant) -
         find_error: fs.error,
         ctx_link: s.context_link().to_string(),
         notice: notice(),
-        mouse: frame.mode(modes::MOUSE),
+        mouse: mode(modes::MOUSE),
         browse: browse_pending,
     };
     if let Some(t0) = started {
-        let shown = frame.cells.iter().filter(|c| !c.text.trim().is_empty()).count();
+        let (cols, rows, shown) = (cached.cols, cached.rows, cached.shown);
         perf::mark("data.frame", || {
-            format!("{key} {}x{} gen={} bytes={} shown={shown} {:.2}ms", frame.cols, frame.rows, view.generation, view.frame.len(), t0.elapsed().as_secs_f64() * 1000.0)
+            format!("{key} {cols}x{rows} gen={} bytes={} shown={shown} {:.2}ms", view.generation, view.frame.len(), t0.elapsed().as_secs_f64() * 1000.0)
         });
     }
     Ok((out, view))
@@ -747,7 +784,7 @@ pub fn waiting(key: &str) -> Result<(), String> {
     perf::mark("data.waiting", || key.to_string());
     let session = TerminalSession::new(80, 24, Box::new(NullLink) as BoxedLink, settings).map_err(|e| e.to_string())?;
     r.previews.remove(key);
-    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Waiting, size: (80, 24), reported: false, pending_copy: None, pending_browse: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None });
+    r.sessions.insert(key.to_string(), Entry { session, conn: Conn::Waiting, size: (80, 24), reported: false, pending_copy: None, pending_browse: None, warm: false, blur_pending: false, epoch: sync::open(key), typed: None, cached: None });
     Ok(())
 }
 
@@ -1757,6 +1794,31 @@ mod tests {
         assert!(!is_ended(key), "re-attached session is live again");
         assert_eq!(frame(key).unwrap().ended, "");
         assert!(send(key, "a").is_ok());
+        detach(key);
+    }
+
+    #[test]
+    fn frame_reuses_cached_encoding_when_generation_is_unchanged() {
+        let key = "test-frame-cache";
+        attach(key, 20, 5, Box::new(regina_terminal::RecordingLink::new(true))).unwrap();
+        ingest(key, StreamEvent::Data(b"hello".to_vec()));
+        let v1 = frame(key).unwrap();
+        let builds_after_first = work(key).unwrap().frames;
+        assert!(builds_after_first >= 1);
+
+        // Repeated idle frame() calls with no state change must reuse the cached encoding
+        // without re-snapshotting libghostty or re-encoding the frame.
+        let v2 = frame(key).unwrap();
+        let v3 = frame(key).unwrap();
+        assert_eq!(v1.frame, v2.frame);
+        assert_eq!(v1.frame, v3.frame);
+        assert_eq!(work(key).unwrap().frames, builds_after_first, "unchanged generation must not rebuild frame");
+
+        // New output bumps generation and rebuilds once.
+        ingest(key, StreamEvent::Data(b" world".to_vec()));
+        let v4 = frame(key).unwrap();
+        assert_ne!(v1.frame, v4.frame);
+        assert_eq!(work(key).unwrap().frames, builds_after_first + 1);
         detach(key);
     }
 }

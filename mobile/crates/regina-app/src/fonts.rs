@@ -22,17 +22,17 @@ pub fn parse_list(out: &str) -> Vec<String> {
     names
 }
 
-static CACHE: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+struct Cache {
+    at: Option<Instant>,
+    names: Vec<String>,
+    loading: bool,
+}
 
-/// The installed monospace families, asked of fontconfig at most every half minute.
-pub fn installed() -> Vec<String> {
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, names)) = cache.as_ref() {
-        if at.elapsed() < Duration::from_secs(30) {
-            return names.clone();
-        }
-    }
-    let names = Command::new("fc-list")
+static CACHE: Mutex<Cache> = Mutex::new(Cache { at: None, names: Vec::new(), loading: false });
+
+/// Runs `fc-list` off the caller's thread and updates [`CACHE`].
+fn probe() -> Vec<String> {
+    Command::new("fc-list")
         .args([":spacing=mono", "family"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -40,9 +40,28 @@ pub fn installed() -> Vec<String> {
         .ok()
         .filter(|o| o.status.success())
         .map(|o| parse_list(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default();
-    *cache = Some((Instant::now(), names.clone()));
-    names
+        .unwrap_or_default()
+}
+
+/// The installed monospace families, refreshed from fontconfig in the background at most
+/// every half minute so the UI thread never blocks on `fc-list`.
+pub fn installed() -> Vec<String> {
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let stale = cache.at.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+    if stale && !cache.loading {
+        cache.loading = true;
+        let spawned = std::thread::Builder::new().name("regina-fonts".into()).spawn(|| {
+            let names = probe();
+            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.names = names;
+            cache.at = Some(Instant::now());
+            cache.loading = false;
+        });
+        if spawned.is_err() {
+            cache.loading = false;
+        }
+    }
+    cache.names.clone()
 }
 
 /// What the Font list shows: [`BASE`], the installed families, and `current` when it is neither (a family the
@@ -76,5 +95,12 @@ mod tests {
         assert_eq!(&c[..2], ["System Mono", "JetBrains Mono"]);
         assert_eq!(c.last().map(String::as_str), Some("Some Family Not Here 1234"));
         assert_eq!(choices("JetBrains Mono").iter().filter(|n| *n == "JetBrains Mono").count(), 1);
+    }
+
+    #[test]
+    fn installed_returns_without_blocking_the_caller() {
+        let t0 = Instant::now();
+        let _ = installed();
+        assert!(t0.elapsed() < Duration::from_millis(100), "installed() blocked caller for {:?}", t0.elapsed());
     }
 }
