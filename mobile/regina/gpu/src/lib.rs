@@ -196,6 +196,8 @@ pub struct Terminal {
     /// The last small change of the screen (typing: row, first and last column), followed across
     /// while the program hides its cursor.
     typed: Option<(u16, u16, u16)>,
+    /// Last encoded frame string decoded by [`Terminal::update`]; identical updates skip decode & repaint.
+    last_frame: String,
 }
 
 /// The viewport's geometry for the grid shown now ([`Terminal::fit`]).
@@ -269,6 +271,7 @@ impl Default for Terminal {
             cam_pinned: None,
             whole: false,
             typed: None,
+            last_frame: String::new(),
         }
     }
 }
@@ -1047,7 +1050,8 @@ impl Surface for Terminal {
             "stretch" => Fit::Stretch,
             _ => Fit::Cover,
         };
-        if (bg != self.bg_path) || bg_opacity != self.bg_opacity || bg_fit != self.bg_fit {
+        let bg_changed = (bg != self.bg_path) || bg_opacity != self.bg_opacity || bg_fit != self.bg_fit;
+        if bg_changed {
             self.fresh = true;
         }
         self.bg_path = bg;
@@ -1058,14 +1062,24 @@ impl Surface for Terminal {
         let family = family.as_str().ok_or_else(|| SurfaceError("terminal.family: expected a string".into()))?.to_string();
         let padding_y = number(padding_y, "padding_y")?.clamp(0.0, 64.0);
         let cell_width = number(cell_width, "cell_width")?.clamp(0.8, 2.0);
-        self.scrollbar = scrollbar.as_bool().ok_or_else(|| SurfaceError("terminal.scrollbar: expected a boolean".into()))?;
+        let scrollbar = scrollbar.as_bool().ok_or_else(|| SurfaceError("terminal.scrollbar: expected a boolean".into()))?;
+        let scrollbar_changed = scrollbar != self.scrollbar;
+        self.scrollbar = scrollbar;
         let font = clamp_font(number(font, "font")?);
         let padding = number(padding, "padding")?.clamp(0.0, 64.0);
         let focused = focused.as_bool().ok_or_else(|| SurfaceError("terminal.focused: expected a boolean".into()))?;
         let text = frame.as_str().ok_or_else(|| SurfaceError("terminal.frame: expected a string".into()))?;
         // Validate everything before changing what is drawn.
+        // Identical encoded frame strings need neither a full Frame::decode nor a GPU repaint.
         let t0 = std::time::Instant::now();
-        let decoded = if text.is_empty() { None } else { Some(Frame::decode(text).map_err(|e| SurfaceError(format!("terminal.frame: {e}")))?) };
+        let decoded = if text.is_empty() || text == self.last_frame {
+            None
+        } else {
+            let f = Frame::decode(text).map_err(|e| SurfaceError(format!("terminal.frame: {e}")))?;
+            self.last_frame.clear();
+            self.last_frame.push_str(text);
+            Some(f)
+        };
         if let Some(f) = &decoded {
             perf::mark("gpu.bind", || {
                 let shown = f.cells.iter().filter(|c| !c.text.trim().is_empty()).count();
@@ -1172,7 +1186,8 @@ impl Surface for Terminal {
         self.cell_width = cell_width;
         self.font = font;
         self.padding = padding;
-        if focused != self.focused {
+        let focused_changed = focused != self.focused;
+        if focused_changed {
             self.focused = focused;
             self.post(Msg::Focus(focused));
             self.post_view(false);
@@ -1182,6 +1197,8 @@ impl Surface for Terminal {
         }
         if relayout {
             self.relayout();
+        } else if bg_changed || scrollbar_changed || focused_changed {
+            self.repaint();
         }
         Ok(())
     }
@@ -1212,7 +1229,7 @@ impl Surface for Terminal {
         {
             0
         } else {
-            5
+            2
         }
     }
 
@@ -1340,13 +1357,15 @@ impl Surface for Terminal {
             self.size = (frame.width, frame.height);
             self.relayout();
         }
-        // The gesture clock: long presses and flings.
-        let frame_now = self.frame.clone();
-        let link = |c: u16, r: u16| frame_now.link_at(c, r).map(|l| l.uri.clone());
-        let blank = |c: u16, r: u16| frame_now.cell(c, r).is_none_or(|cell| cell.text.trim().is_empty());
-        if let Some(view) = self.gesture_view(&link, &blank) {
-            for m in self.gesture.tick(&view, frame.now_ms) {
-                self.post(m);
+        // The gesture clock: long presses and flings. Skip cloning the whole Frame when idle.
+        if self.gesture.animating() {
+            let frame_now = self.frame.clone();
+            let link = |c: u16, r: u16| frame_now.link_at(c, r).map(|l| l.uri.clone());
+            let blank = |c: u16, r: u16| frame_now.cell(c, r).is_none_or(|cell| cell.text.trim().is_empty());
+            if let Some(view) = self.gesture_view(&link, &blank) {
+                for m in self.gesture.tick(&view, frame.now_ms) {
+                    self.post(m);
+                }
             }
         }
         // A fling over the viewport moves it.
@@ -1892,7 +1911,7 @@ mod tests {
         let fg = Rgb::hex24(0xd2d4d9);
         let bg = Rgb::hex24(0x17191d);
         let mut t = Terminal::default();
-        assert_eq!(t.max_fps(), 5, "idle: only a blinking cursor draws");
+        assert_eq!(t.max_fps(), 2, "idle: only a blinking cursor draws");
         press(&mut t, "KeyA", "a", true);
         assert_eq!(t.max_fps(), 0, "a key's echo must not wait for a paced slot");
         // The draw that showed it (render takes the time, as here).
@@ -1901,7 +1920,7 @@ mod tests {
         t.now_ms = 10_000.0 + ACTIVE_MS - 1.0;
         assert_eq!(t.max_fps(), 0, "still typing: the next echo is drawn at once");
         t.now_ms = 10_000.0 + ACTIVE_MS;
-        assert_eq!(t.max_fps(), 5, "a second later only the cursor blinks");
+        assert_eq!(t.max_fps(), 2, "a second later only the cursor blinks");
         let inputs = |frame: &Frame| -> Vec<Value> {
             let mut v: Vec<Value> = t.arguments().into_iter().map(|(_, v)| v).collect();
             v[0] = Value::str(&frame.encode());
@@ -1910,7 +1929,7 @@ mod tests {
         let same = inputs(&Frame::blank(80, 24, fg, bg));
         let echoed = inputs(&Frame::blank(81, 24, fg, bg));
         t.bind(&same, None).unwrap();
-        assert_eq!(t.max_fps(), 5, "the same screen again changes nothing");
+        assert_eq!(t.max_fps(), 2, "the same screen again changes nothing");
         t.bind(&echoed, None).unwrap();
         assert_eq!(t.max_fps(), 0, "output (an echo) is drawn at the display's rate");
     }
@@ -2657,5 +2676,30 @@ mod tests {
             at_ms: 100.0,
         });
         assert_eq!(t.messages(), vec!["scroll -2".to_string()], "main-screen wheel must scroll locally and never send wheel or view");
+    }
+
+    #[test]
+    fn identical_frame_update_skips_decode_and_repaint() {
+        let mut t = Terminal::default();
+        t.set_scale(1.0);
+        t.size(400.0, 300.0);
+        let l = t.layout.unwrap();
+        let mut f = Frame::blank(l.cols, l.rows, Rgb::new(220, 220, 220), Rgb::new(10, 10, 10));
+        f.generation = 7;
+        f.cells[0].text = "a".into();
+        bind_frame(&mut t, &f);
+        assert!(t.fresh, "first frame must mark fresh");
+        assert_eq!(t.frame.generation, 7);
+
+        // Re-binding the exact same encoded frame string must skip Frame::decode and not mark fresh.
+        t.fresh = false;
+        t.frame.generation = 999;
+        bind_frame(&mut t, &f);
+        assert_eq!(t.frame.generation, 999, "identical frame string must skip Frame::decode");
+        assert!(!t.fresh, "identical frame string must not trigger repaint");
+        // Idle blinking cursor cadence stays low (2 fps, not 5+ fps).
+        t.active_at = -10_000.0;
+        t.now_ms = 10_000.0;
+        assert_eq!(t.max_fps(), 2);
     }
 }

@@ -27,7 +27,7 @@
 //! Output queued for a session another one replaced (a new attachment) is dropped: each session has
 //! its own number ([`open`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -136,6 +136,36 @@ fn announcer() -> MutexGuard<'static, Option<Announce>> {
 /// What tells the view a terminal's screen changed (the screen topic): called after each unit.
 pub fn set_announce(f: impl Fn() + Send + Sync + 'static) {
     *announcer() = Some(Arc::new(f));
+}
+
+fn visible_set() -> MutexGuard<'static, Option<HashSet<String>>> {
+    static V: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    V.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Records the terminal key(s) currently shown on screen. Background warm-attached
+/// terminals continue to have their streams applied on the sync thread, but do not wake
+/// the UI main thread with `TOPIC_SCREEN` until they become visible.
+pub fn set_visible(keys: impl IntoIterator<Item = String>) {
+    let set: HashSet<String> = keys.into_iter().collect();
+    *visible_set() = Some(set);
+}
+
+#[cfg(test)]
+pub fn clear_visible() {
+    *visible_set() = None;
+}
+
+fn should_announce(visible: Option<&HashSet<String>>, key: &str) -> bool {
+    match visible {
+        None => true,
+        Some(set) => set.contains(key),
+    }
+}
+
+fn is_visible(key: &str) -> bool {
+    let v = visible_set();
+    should_announce(v.as_ref(), key)
 }
 
 fn announce() {
@@ -332,7 +362,9 @@ fn step_from(thread: bool) -> Option<Unit> {
     let (key, epoch, events, bytes) = take_unit(thread)?;
     let unit = apply(&key, epoch, events, bytes);
     done();
-    announce();
+    if is_visible(&key) {
+        announce();
+    }
     Some(unit)
 }
 
@@ -448,7 +480,7 @@ pub fn idle_step(now: Instant) -> (Vec<Unit>, Option<Instant>) {
         // A rebuild that made more possible (the load's next chunk) is due again at once.
         next = Some(next.map_or(now, |n| n.min(now)));
     }
-    if !units.is_empty() {
+    if units.iter().any(|u| is_visible(&u.key)) {
         announce();
     }
     (units, next)
@@ -603,6 +635,36 @@ mod tests {
         enqueue(key, StreamEvent::Data(b"late".to_vec()));
         assert_eq!(pending(), 0);
         set_thread(true);
+    }
+
+    #[test]
+    fn background_terminals_do_not_announce_screen_topic() {
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let vis = "sync-vis";
+        let bg = "sync-bg";
+        // Before any screen registers visible keys, all terminals announce.
+        assert!(should_announce(None, bg));
+        // Once a screen registers visible keys, only visible terminals announce.
+        let mut set = HashSet::new();
+        set.insert(vis.to_string());
+        assert!(!should_announce(Some(&set), bg), "background terminal must not wake TOPIC_SCREEN");
+        assert!(should_announce(Some(&set), vis), "visible terminal must wake TOPIC_SCREEN");
+
+        // Background terminals still have their queued output applied cleanly by step().
+        set_thread(false);
+        attach(vis);
+        attach(bg);
+        set_visible([vis.to_string()]);
+        enqueue(bg, StreamEvent::Data(b"bg-output".to_vec()));
+        enqueue(vis, StreamEvent::Data(b"vis-output".to_vec()));
+        while step().is_some() {}
+        assert_eq!(shown(bg), "bg-output");
+        assert_eq!(shown(vis), "vis-output");
+
+        clear_visible();
+        set_thread(true);
+        super::super::detach(vis);
+        super::super::detach(bg);
     }
 
     #[test]

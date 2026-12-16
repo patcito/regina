@@ -158,6 +158,8 @@ pub struct Regina {
     /// The file being written for the share sheet (a piece at a time).
     dl_out: Option<DlOut>,
     /// Names of downloads the file browser's Open asked for (docs/file-manager.md): handed to the system's opener.
+    /// When `warm_terminals()` last ran, so repeated `live()` queries don't re-scan candidates on every tick/event.
+    last_warm: Option<std::time::Instant>,
     dl_open: Vec<String>,
     /// Names of video downloads requested by the embedded media viewer: played inline from `app:/cache/dl/<name>`.
     dl_video: Vec<String>,
@@ -286,7 +288,7 @@ impl Default for Regina {
         let screen = native.clone();
         terminal::sync::set_announce(move || screen.changed(wire::TOPIC_SCREEN));
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
-        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None, dl_open: Vec::new(), dl_video: Vec::new(), dl_last: None, recent_pair: None, links_now: 0.0, pending_open: None, pending_context: None, files_memo: Default::default() }
+        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None, dl_open: Vec::new(), dl_video: Vec::new(), dl_last: None, recent_pair: None, links_now: 0.0, pending_open: None, pending_context: None, files_memo: Default::default(), last_warm: None }
     }
 }
 
@@ -2386,6 +2388,11 @@ impl Regina {
         if cfg!(any(target_os = "android", target_os = "ios")) || !self.core.loaded || !answers_live() || !warm_enabled() {
             return;
         }
+        let now = std::time::Instant::now();
+        if self.last_warm.is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(1)) {
+            return;
+        }
+        self.last_warm = Some(now);
         let candidates = self.core.warm_candidates();
         // A warm terminal that is gone (it ended, or its host went away) is let go: it is not kept for ever.
         let live: std::collections::HashSet<&str> = candidates.iter().map(|(k, _, _)| k.as_str()).collect();
@@ -2451,8 +2458,10 @@ impl Regina {
         let scopes = texts(args, 3);
         let bgs = texts(args, 4);
         let live = answers_live();
+        let pane_keys = texts(args, 0);
+        terminal::sync::set_visible(pane_keys.iter().cloned());
         let mut out = Vec::new();
-        for key in texts(args, 0) {
+        for key in pane_keys {
             // Each pane in its tab's, space's or host's theme (themeScopes), else the app's.
             let theme = scoped_canvas_theme(&self.core, &key, &global, &scopes);
             self.sync_terminal(&key);
@@ -3026,6 +3035,7 @@ impl Regina {
         if source == "terminalFrame" {
             // The frame is asked on every tick and on the network's wake-up:
             // advance the clock so a request's answer, or output, is in it.
+            terminal::sync::set_visible([key.clone()]);
             store.observe_topic(wire::TOPIC_SCREEN);
             store.observe_topic(wire::TOPIC_NET);
             if let Some(now) = args.get(1).and_then(Value::as_number) {

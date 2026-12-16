@@ -57,6 +57,33 @@ pub fn placeholder(source: &str) -> Option<Value> {
     })
 }
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+fn install_once(seen: &OnceLock<Mutex<HashSet<PathBuf>>>, dir: &Path, install: impl FnOnce(&Path)) {
+    let set = seen.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.insert(dir.to_path_buf()) {
+        drop(guard);
+        install(dir);
+    }
+}
+
+fn ensure_themes_installed(dir: &Path) {
+    static SEEN: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    install_once(&SEEN, dir, |d| {
+        let _ = regina_app::theme_files::install(d);
+    });
+}
+
+fn ensure_layouts_installed(dir: &Path) {
+    static SEEN: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    install_once(&SEEN, dir, |d| {
+        let _ = regina_app::layouts::install(d);
+    });
+}
+
 pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
     let dir = settings_file::app_dir();
     Some(Ok(match source {
@@ -77,7 +104,7 @@ pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> 
             if number(args, 0) == 0.0 {
                 return placeholder(source).map(Ok);
             }
-            let _ = regina_app::theme_files::install(&dir);
+            ensure_themes_installed(&dir);
             Value::list(
                 themes::custom()
                     .into_iter()
@@ -99,11 +126,11 @@ pub fn answer(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> 
             if number(args, 0) == 0.0 {
                 return placeholder(source).map(Ok);
             }
-            let _ = regina_app::layouts::install(&dir);
+            ensure_layouts_installed(&dir);
             layout_view(&regina_app::layouts::load(&dir, &regina_app::layouts::active(&dir)))
         }
         "layoutList" => {
-            let _ = regina_app::layouts::install(&dir);
+            ensure_layouts_installed(&dir);
             let shown = regina_app::layouts::active(&dir);
             Value::list(
                 regina_app::layouts::names(&dir)
