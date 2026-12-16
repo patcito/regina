@@ -8,10 +8,10 @@ url="https://github.com/patcito/regina"
 license=('Apache-2.0')
 options=('!strip' '!debug')
 _asset="regina-app-${pkgver}-1-x86_64.pkg.tar.zst"
-_debug_asset="regina-exact-linux-x86_64-debug.tar.gz"
+_debug_asset="regina-exact-linux-x86_64-debug-${pkgver}.tar.gz"
 source=(
   "https://github.com/patcito/regina/releases/download/@@TAG@@/${_asset}"
-  "https://github.com/patcito/regina/releases/download/@@TAG@@/${_debug_asset}"
+  "${_debug_asset}::https://github.com/patcito/regina/releases/download/@@TAG@@/regina-exact-linux-x86_64-debug.tar.gz"
 )
 sha256sums=(
   '@@SHA256@@'
