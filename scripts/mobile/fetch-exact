@@ -59,18 +59,45 @@ fi
 
 [ "$(git -C "$DEST" rev-parse HEAD)" = "$PIN" ] || die "checkout is not at $PIN"
 
-# Regina's patches to the SDK (mobile/patches/exact/*.patch: the macOS app built
-# on Linux). The pin does not move: each patch is applied to the working tree
-# once, and a tree that has it already is left alone.
-for patch in "$ROOT"/mobile/patches/exact/*.patch; do
-  [ -e "$patch" ] || continue
-  if git -C "$DEST" apply --check --reverse "$patch" >/dev/null 2>&1; then
-    echo "exact sdk patch already applied: $(basename "$patch")"
+# Regina's patches to the SDK (mobile/patches/exact/*.patch). The pin does not
+# move: we record a stamp of the pin and patch hashes in .git/regina-patches.stamp
+# so repeated runs are idempotent even when later patches touch lines adjacent
+# to earlier ones (where per-patch `git apply --reverse --check` fails). When
+# the stamp is missing or differs, reset to the pin (keeping gitignored build
+# caches like node_modules and target) and apply all patches in forward order.
+hash_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
   else
+    git hash-object "$1"
+  fi
+}
+
+STAMP="$DEST/.git/regina-patches.stamp"
+WANT_STAMP="$(
+  printf 'pin %s\n' "$PIN"
+  for patch in "$ROOT"/mobile/patches/exact/*.patch; do
+    [ -e "$patch" ] || continue
+    printf '%s  %s\n' "$(hash_file "$patch")" "$(basename "$patch")"
+  done
+)"
+
+if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT_STAMP" ]; then
+  echo "exact sdk patches already applied ($PIN)"
+else
+  rm -f "$STAMP"
+  git -C "$DEST" reset --hard -q "$PIN"
+  # Keep gitignored files (node_modules, target); remove untracked files from earlier patches.
+  git -C "$DEST" clean -fdq
+  for patch in "$ROOT"/mobile/patches/exact/*.patch; do
+    [ -e "$patch" ] || continue
     git -C "$DEST" apply --whitespace=nowarn "$patch" || die "cannot apply $patch to $DEST (the SDK is not at the pin it was written for?)"
     echo "exact sdk patched: $(basename "$patch")"
-  fi
-done
+  done
+  printf '%s\n' "$WANT_STAMP" > "$STAMP"
+fi
 
 run_bun() { # <dir> <args...>: bun in <dir>, under safewrap where the machine has it,
   # with Rust at the SDK's own toolchain (scripts/mobile/lib.sh, exact_rust)
