@@ -1,0 +1,422 @@
+Pace readback GPU canvases by Surface::max_fps and skip idle picture_presented commits.
+
+1. Readback-composed GPU canvases (Linux desktop): `Surfaces::pixels` previously
+   left `rested_pixels` empty whenever `gpu_readback` returned `2` (surface wants
+   another frame), causing `Surfaces::has_pending_readback` -> `Presenter::dirty`
+   to request a full-window redraw on every event-loop turn at unthrottled CPU
+   rate (~37 fps, 100% UI-thread CPU) even when the canvas requested a low
+   `Surface::max_fps` (e.g. an idle blinking terminal cursor). Query `gpu_max_fps`
+   on code `2`, store the next due timestamp in `paced_pixels`, expose it through
+   `Presenter::non_idle_wake_due_ms`, and still wake immediately on `frame_pending`
+   so typing, scrolling, and terminal output remain zero-latency.
+
+2. Presentation acknowledgement: `Presenter::picture_presented` previously called
+   `after_commit()` (`finish_commit` -> `sync_owners` -> `sync_reach` ->
+   `all_scroll_terms_with_band`) unconditionally on every presented frame, even
+   after the first frame when no motion, press, or commit occurred. Skip
+   `after_commit()` when the page was already seen, `paint` and `presses` are
+   false, and `kernel().epoch()` is unchanged.
+
+diff --git a/host/painted/src/presenter.rs b/host/painted/src/presenter.rs
+index 1178cb94..db331c0a 100644
+--- a/host/painted/src/presenter.rs
++++ b/host/painted/src/presenter.rs
+@@ -963,7 +963,9 @@ impl<D: DataSource> Presenter<D> {
+         self.dirty
+             || self.picture_dirty
+             || !self.surfaces.captures.is_empty()
+-            || self.surfaces.has_pending_readback(self.host.kernel())
++            || self
++                .surfaces
++                .has_pending_readback(self.host.kernel(), self.host.now())
+             || self.host.holds_uncarried()
+             || self.host.press_picture_owed()
+             || self.host.runner().canvas_owed(&|_| true)
+@@ -987,7 +989,10 @@ impl<D: DataSource> Presenter<D> {
+ 
+     /// A display needs another animation or GPU canvas frame.
+     pub fn wants_display_frames(&self) -> bool {
+-        self.wants_frames() || self.surfaces.wants_rendered_frame(self.host.kernel())
++        self.wants_frames()
++            || self
++                .surfaces
++                .wants_rendered_frame(self.host.kernel(), self.host.now())
+     }
+ 
+     /// The viewport changed.
+diff --git a/host/painted/src/presenter/hatch.rs b/host/painted/src/presenter/hatch.rs
+index 4fe79c11..cf1d8c55 100644
+--- a/host/painted/src/presenter/hatch.rs
++++ b/host/painted/src/presenter/hatch.rs
+@@ -637,6 +637,11 @@ impl<D: DataSource> Presenter<D> {
+             .chain(self.lowered_svg_hover_due_ms().filter(|due| *due > now))
+             .chain(self.image_turn_due_in_ms().map(|ms| now + ms))
+             .chain(self.surfaces.performance_due_in_ms().map(|ms| now + ms))
++            .chain(
++                self.surfaces
++                    .readback_due_ms(self.host.kernel())
++                    .filter(|due| *due > now),
++            )
+             .reduce(f64::min)
+     }
+ 
+diff --git a/host/painted/src/presenter/present.rs b/host/painted/src/presenter/present.rs
+index 46c81804..92f219e1 100644
+--- a/host/painted/src/presenter/present.rs
++++ b/host/painted/src/presenter/present.rs
+@@ -70,9 +70,18 @@ impl<D: DataSource> Presenter<D> {
+         if carried.host != self.hosts {
+             return None;
+         }
++        let was_seen = self.host.runner().presented().seen;
++        let epoch = self.host.kernel().epoch();
+         let (paint, error) = self.host.picture_presented(carried.motion, at_ms);
+-        self.dirty |= paint | self.host.presses_presented(carried.press_generation);
+-        error.or_else(|| self.after_commit())
++        let presses = self.host.presses_presented(carried.press_generation);
++        self.dirty |= paint | presses;
++        if error.is_some() {
++            return error;
++        }
++        if was_seen && !paint && !presses && self.host.kernel().epoch() == epoch {
++            return None;
++        }
++        self.after_commit()
+     }
+ 
+     /// `prefer presented`: `exactPage().presented` held at `value`, moving
+diff --git a/host/painted/src/presenter/present_tests.rs b/host/painted/src/presenter/present_tests.rs
+index 4dc46ec8..bde070a9 100644
+--- a/host/painted/src/presenter/present_tests.rs
++++ b/host/painted/src/presenter/present_tests.rs
+@@ -392,3 +392,21 @@ component App
+     let _ = p2.clock(500.);
+     assert!((p2.host.presented(id2).translate.1 - 250.).abs() < 1e-2);
+ }
++
++#[test]
++fn subsequent_idle_picture_presented_skips_after_commit() {
++    let mut p = display();
++    // First present marks the page presented and runs after_commit.
++    let first = p.picture_carried();
++    assert_eq!(p.picture_presented(first, 16.), None);
++    let commits_after_first = p.finished_commits;
++
++    // A subsequent present with no motion, press, or commit skips after_commit.
++    p.frame();
++    let second = p.picture_carried();
++    assert_eq!(p.picture_presented(second, 32.), None);
++    assert_eq!(
++        p.finished_commits, commits_after_first,
++        "idle picture_presented must not run finish_commit/sync_owners"
++    );
++}
+diff --git a/host/painted/src/surfaces.rs b/host/painted/src/surfaces.rs
+index 3d1cd7c4..23d18c8a 100644
+--- a/host/painted/src/surfaces.rs
++++ b/host/painted/src/surfaces.rs
+@@ -537,6 +537,11 @@ pub(crate) struct Surfaces {
+     defer_readback: bool,
+     drawn_sizes: BTreeMap<u32, (f32, f32)>,
+     rested_pixels: BTreeMap<u32, (u32, f32, f32, f32)>,
++    /// Readback canvases that asked for another frame under a `Surface::max_fps`
++    /// cap: their last drawn extent and the host clock (`ms`) of their next due
++    /// frame, so `has_pending_readback` sleeps until then instead of repainting
++    /// on every event-loop turn.
++    paced_pixels: BTreeMap<u32, ((u32, f32, f32, f32), f64)>,
+     performance_due: Option<std::time::Instant>,
+     edits_admitted: bool,
+     restore: Option<Result<std::sync::Arc<[u8]>, String>>,
+diff --git a/host/painted/src/surfaces/pixels.rs b/host/painted/src/surfaces/pixels.rs
+index 80d25c99..a843e81b 100644
+--- a/host/painted/src/surfaces/pixels.rs
++++ b/host/painted/src/surfaces/pixels.rs
+@@ -40,6 +40,24 @@ impl Abi {
+             1.0
+         }
+     }
++
++    /// The canvas's frame-rate cap (`Surface::max_fps`, 0 for none), defaulting
++    /// to 0 when an older module lacks the export.
++    pub(super) fn max_fps(&self, id: u32) -> u32 {
++        let address = *self
++            .symbols
++            .borrow_mut()
++            .entry(b"gpu_max_fps")
++            .or_insert_with(|| {
++                unsafe { self.library.get::<usize>(b"gpu_max_fps") }.map_or(0, |s| *s)
++            });
++        if address == 0 {
++            0
++        } else {
++            // SAFETY: gpu/src/native.rs declares `gpu_max_fps(u32) -> u32`.
++            unsafe { std::mem::transmute::<usize, Read>(address)(id) }
++        }
++    }
+ }
+ 
+ impl Surfaces {
+@@ -50,9 +68,11 @@ impl Surfaces {
+     }
+ 
+     /// Whether any readback-composed GPU canvas has not settled to rest or has
+-    /// pending work (including an asynchronous `SurfaceWaker::wake`). Excludes
+-    /// the full-window Windows canvas and zero-extent canvases that `pixels` skips.
+-    pub(crate) fn has_pending_readback(&self, kernel: &exact_kernel::Kernel) -> bool {
++    /// pending work (including an asynchronous `SurfaceWaker::wake`), honoring
++    /// `Surface::max_fps` pacing for canvases that requested another frame.
++    /// Excludes the full-window Windows canvas and zero-extent canvases that
++    /// `pixels` skips.
++    pub(crate) fn has_pending_readback(&self, kernel: &exact_kernel::Kernel, now: f64) -> bool {
+         #[cfg(windows)]
+         let window_canvas = self.window_canvas();
+         #[cfg(not(windows))]
+@@ -63,13 +83,52 @@ impl Surfaces {
+                     .node(view)
+                     .is_some_and(|n| n.frame.width > 0.0 && n.frame.height > 0.0)
+                 && self.abis.get(&c.artifact).is_some_and(|a| {
+-                    a.rendered && (!self.rested_pixels.contains_key(&view) || a.frame_pending(c.id))
++                    if !a.rendered {
++                        return false;
++                    }
++                    if a.frame_pending(c.id) {
++                        return true;
++                    }
++                    if self.rested_pixels.contains_key(&view) {
++                        return false;
++                    }
++                    self.paced_pixels
++                        .get(&view)
++                        .is_none_or(|&(_, next_ms)| now >= next_ms)
+                 })
+         })
+     }
+ 
++    /// Next host clock (`ms`) at which a `Surface::max_fps`-paced readback
++    /// canvas wants a frame, so the event loop sleeps until then.
++    pub(crate) fn readback_due_ms(&self, kernel: &exact_kernel::Kernel) -> Option<f64> {
++        #[cfg(windows)]
++        let window_canvas = self.window_canvas();
++        #[cfg(not(windows))]
++        let window_canvas: Option<u32> = None;
++        self.canvases
++            .iter()
++            .filter_map(|(&view, c)| {
++                if window_canvas == Some(view) {
++                    return None;
++                }
++                if !kernel
++                    .node(view)
++                    .is_some_and(|n| n.frame.width > 0.0 && n.frame.height > 0.0)
++                {
++                    return None;
++                }
++                let abi = self.abis.get(&c.artifact).filter(|a| a.rendered)?;
++                if abi.frame_pending(c.id) {
++                    return None;
++                }
++                self.paced_pixels.get(&view).map(|&(_, next_ms)| next_ms)
++            })
++            .reduce(f64::min)
++    }
++
+     /// Whether any rendered GPU canvas (readback or full-window) wants a frame.
+-    pub(crate) fn wants_rendered_frame(&self, kernel: &exact_kernel::Kernel) -> bool {
++    pub(crate) fn wants_rendered_frame(&self, kernel: &exact_kernel::Kernel, now: f64) -> bool {
+         #[cfg(windows)]
+         if let Some(view) = self.window_canvas() {
+             if kernel
+@@ -87,7 +146,7 @@ impl Surfaces {
+                 }
+             }
+         }
+-        self.has_pending_readback(kernel)
++        self.has_pending_readback(kernel, now)
+     }
+     pub(crate) fn pixels<D: DataSource>(
+         &mut self,
+@@ -120,9 +179,14 @@ impl Surfaces {
+             }
+             let draw_scale = scale * abi.render_scale(canvas.id);
+             let extent = (canvas.id, width, height, draw_scale);
+-            if self.rested_pixels.get(&view) == Some(&extent)
++            let now = host.now();
++            let paced_hit = self
++                .paced_pixels
++                .get(&view)
++                .is_some_and(|&(paced_extent, next_ms)| paced_extent == extent && now < next_ms);
++            if (self.rested_pixels.get(&view) == Some(&extent) || paced_hit)
+                 && previous.contains_key(&view)
+-                && !abi.frame_dirty(canvas.id, host.now())
++                && !abi.frame_dirty(canvas.id, now)
+                 // A readback has no callback of its own to retry an undecided tick.
+                 && !abi.frame_pending(canvas.id)
+             {
+@@ -130,6 +194,7 @@ impl Surfaces {
+                 continue;
+             }
+             self.rested_pixels.remove(&view);
++            self.paced_pixels.remove(&view);
+             let (w, h) = (
+                 ((width * draw_scale).round() as u32).max(1),
+                 ((height * draw_scale).round() as u32).max(1),
+@@ -170,6 +235,12 @@ impl Surfaces {
+                 self.drawn_sizes.insert(view, (width, height));
+                 if code == 0 {
+                     self.rested_pixels.insert(view, extent);
++                } else {
++                    let cap = abi.max_fps(canvas.id);
++                    if cap > 0 {
++                        let interval_ms = 1000.0 / f64::from(cap);
++                        self.paced_pixels.insert(view, (extent, now + interval_ms));
++                    }
+                 }
+                 shown.push(view);
+                 if let Some(pixels) = Pixmap::from_vec(bytes, size) {
+diff --git a/host/painted/src/surfaces/retire.rs b/host/painted/src/surfaces/retire.rs
+index a953e4f9..5f6860b3 100644
+--- a/host/painted/src/surfaces/retire.rs
++++ b/host/painted/src/surfaces/retire.rs
+@@ -14,6 +14,7 @@ impl Surfaces {
+             abi.agent(c.id, &json!({"op":"state"}))["world"]["developmentEdits"] == true;
+         abi.destroy(c.id);
+         self.rested_pixels.remove(&view);
++        self.paced_pixels.remove(&view);
+         self.drawn_sizes.remove(&view);
+         self.haptics.gone(view);
+         if c.owner {
+diff --git a/host/painted/src/surfaces/shaders/tests.rs b/host/painted/src/surfaces/shaders/tests.rs
+index 289e5b89..6db53ffd 100644
+--- a/host/painted/src/surfaces/shaders/tests.rs
++++ b/host/painted/src/surfaces/shaders/tests.rs
+@@ -583,3 +583,130 @@ uint32_t gpu_readback(uint32_t id, float w, float h, float scale, double now, un
+     drop(p);
+     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+ }
++
++#[test]
++fn paced_readback_honors_max_fps_and_wakes_immediately_on_frame_pending() {
++    use crate::presenter::PainterChoice;
++
++    let (path, mut compat) = super::super::tests::fixture();
++    let source = path.with_file_name("probe.c");
++    let mut text = std::fs::read_to_string(&source).unwrap();
++    text.push_str(
++        r#"
++static uint32_t paced_reads = 0;
++static uint32_t paced_cap = 5;
++static uint32_t paced_pending = 0;
++uint32_t gpu_load(void) { return 0; }
++uint32_t gpu_max_fps(uint32_t id) { (void)id; return paced_cap; }
++void test_set_paced_cap(uint32_t cap) { paced_cap = cap; }
++void test_set_paced_pending(uint32_t p) { paced_pending = p; }
++uint32_t test_paced_reads(void) { return paced_reads; }
++uint32_t gpu_readback(uint32_t id, float w, float h, float scale, double now, unsigned char *pixels, size_t len) {
++  (void)id; (void)w; (void)h; (void)scale; (void)now;
++  paced_reads++;
++  memset(pixels, 0, len);
++  return 2;
++}
++"#,
++    );
++    // Override fixture's gpu_frame_pending to be controllable.
++    let text = text.replace(
++        "uint32_t gpu_frame_pending(uint32_t id) { (void)id; return 0; }",
++        "uint32_t gpu_frame_pending(uint32_t id) { (void)id; return paced_pending; }",
++    );
++    std::fs::write(&source, text).unwrap();
++    super::super::tests::compile_fixture(&source, &path);
++    compat["embedded"]["gpu"]["sha256"] =
++        super::super::digest::bytes_digest(&std::fs::read(&path).unwrap(), true).into();
++
++    let plan =
++        contract::compile("component App\n  view\n    canvas width=100 height=100\n").unwrap();
++    let (mut p, error) = crate::Presenter::boot_with(
++        &plan.encode(),
++        (),
++        (100., 100.),
++        1.,
++        path.parent().unwrap().into(),
++        PainterChoice::Canvas,
++    )
++    .unwrap();
++    assert!(error.is_none(), "{error:?}");
++    let view = p
++        .host
++        .preorder()
++        .into_iter()
++        .find(|id| p.host.kernel().node(*id).unwrap().node_type == exact_kernel::NodeType::Canvas)
++        .unwrap();
++    let mut abi = Abi::open_path(&path, &compat, "").unwrap();
++    abi.load_device().unwrap();
++    abi.rendered = true;
++    let dirty = unsafe { abi.symbol::<unsafe extern "C" fn(u32)>(b"test_frame_dirty") };
++    let set_cap = unsafe { abi.symbol::<unsafe extern "C" fn(u32)>(b"test_set_paced_cap") };
++    let set_pending = unsafe { abi.symbol::<unsafe extern "C" fn(u32)>(b"test_set_paced_pending") };
++    let reads = unsafe { abi.symbol::<unsafe extern "C" fn() -> u32>(b"test_paced_reads") };
++    unsafe { dirty(0) };
++    p.surfaces.abis.insert(String::new(), abi);
++    p.surfaces.canvases.insert(
++        view,
++        super::super::Canvas {
++            id: 1,
++            name: "paced".into(),
++            artifact: String::new(),
++            owner: true,
++            performance: false,
++            since: 0,
++            held: Default::default(),
++            restored_controls: None,
++            restore_error: None,
++            restore_input: false,
++            restore_bytes: None,
++            restore_logged: false,
++            uploaded: None,
++        },
++    );
++
++    // First readback returns 2 (wants another frame) with max_fps=5 (200ms).
++    let mut pixels = p.surfaces.pixels(&mut p.host, 1., Default::default(), None);
++    assert_eq!(unsafe { reads() }, 1);
++    assert!(
++        !p.surfaces.has_pending_readback(p.host.kernel(), 0.0),
++        "paced readback must not report pending immediately after draw"
++    );
++    assert!(
++        !p.surfaces.has_pending_readback(p.host.kernel(), 199.0),
++        "paced readback must stay quiet until its 200ms deadline"
++    );
++    assert_eq!(p.surfaces.readback_due_ms(p.host.kernel()), Some(200.0));
++    assert_eq!(p.non_idle_wake_due_ms(), Some(200.0));
++
++    // Unrelated repaint before 200ms reuses the previous pixels without re-running gpu_readback.
++    let kept = pixels[&view].pixels.clone();
++    pixels = p.surfaces.pixels(&mut p.host, 1., pixels, None);
++    assert!(Arc::ptr_eq(&kept, &pixels[&view].pixels));
++    assert_eq!(unsafe { reads() }, 1);
++
++    // Reaching 200ms makes the readback pending again.
++    assert!(p.surfaces.has_pending_readback(p.host.kernel(), 200.0));
++
++    // Input/output (frame_pending=1) wakes immediately even before 200ms.
++    unsafe { set_pending(1) };
++    assert!(
++        p.surfaces.has_pending_readback(p.host.kernel(), 50.0),
++        "frame_pending must bypass pacing for zero-latency input/output"
++    );
++    unsafe { set_pending(0) };
++
++    // Uncapped (max_fps=0) stays immediately pending as before.
++    unsafe { set_cap(0) };
++    p.tick(200.0);
++    let _pixels = p.surfaces.pixels(&mut p.host, 1., pixels, None);
++    assert_eq!(unsafe { reads() }, 2);
++    assert!(
++        p.surfaces.has_pending_readback(p.host.kernel(), 200.0),
++        "uncapped canvas must remain immediately pending"
++    );
++    assert_eq!(p.surfaces.readback_due_ms(p.host.kernel()), None);
++
++    drop(p);
++    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
++}

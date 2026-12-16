@@ -989,6 +989,17 @@ impl Terminal {
             self.relayout();
         }
     }
+
+    /// Whether this terminal should keep drawing for a blinking cursor or
+    /// blinking text: only while the pane is focused and the window is visible
+    /// and focused.
+    fn blinking(&self) -> bool {
+        self.focused
+            && self.window_focus
+            && self.shown
+            && (self.frame.cursor.is_some_and(|c| c.blinking)
+                || self.frame.cells.iter().any(|c| c.attrs.has(regina_frame::Attrs::BLINK)))
+    }
 }
 fn number(v: &Value, name: &str) -> Result<f32, SurfaceError> {
     v.as_number().filter(|n| n.is_finite()).map(|n| n as f32).ok_or_else(|| SurfaceError(format!("terminal.{name}: expected a number")))
@@ -1004,12 +1015,29 @@ impl Surface for Terminal {
     /// (Interrupted/Resumed on the desktops that report it). The terminal hears
     /// how it is shown, and the core sizes it for the viewer in use.
     fn lifecycle(&mut self, event: Lifecycle) {
-        match event {
-            Lifecycle::Hidden => self.shown = false,
-            Lifecycle::Visible => self.shown = true,
-            Lifecycle::Interrupted => self.window_focus = false,
-            Lifecycle::Resumed => self.window_focus = true,
+        let woke = match event {
+            Lifecycle::Hidden => {
+                self.shown = false;
+                false
+            }
+            Lifecycle::Visible => {
+                let was = self.shown;
+                self.shown = true;
+                !was
+            }
+            Lifecycle::Interrupted => {
+                self.window_focus = false;
+                false
+            }
+            Lifecycle::Resumed => {
+                let was = self.window_focus;
+                self.window_focus = true;
+                !was
+            }
             _ => return,
+        };
+        if woke && self.blinking() {
+            self.repaint();
         }
         self.post_view(false);
     }
@@ -1523,9 +1551,7 @@ impl Surface for Terminal {
         }
         // Keep drawing while something moves: a fling, a pinch, the indicator
         // fading, a blinking cursor or text (paced by `max_fps`).
-        let blinking = self.focused
-            && (self.frame.cursor.is_some_and(|c| c.blinking)
-                || self.frame.cells.iter().any(|c| c.attrs.has(regina_frame::Attrs::BLINK)));
+        let blinking = self.blinking();
         self.gesture.animating()
             || self.gesture.zoom().is_some()
             || self.gesture.view_zoom().is_some()
@@ -2701,5 +2727,37 @@ mod tests {
         t.active_at = -10_000.0;
         t.now_ms = 10_000.0;
         assert_eq!(t.max_fps(), 2);
+    }
+
+    #[test]
+    fn unfocused_or_hidden_window_stops_cursor_blink() {
+        let mut t = Terminal::default();
+        t.set_scale(1.0);
+        t.size(400.0, 300.0);
+        let l = t.layout.unwrap();
+        let mut f = Frame::blank(l.cols, l.rows, Rgb::new(220, 220, 220), Rgb::new(10, 10, 10));
+        f.cursor = Some(regina_frame::FrameCursor {
+            col: 0,
+            row: 0,
+            shape: regina_frame::CursorShape::Block,
+            color: Rgb::new(220, 220, 220),
+            text_color: Rgb::new(10, 10, 10),
+            blinking: true,
+            wide: false,
+        });
+        bind_frame(&mut t, &f);
+        assert!(t.blinking(), "focused visible window with blinking cursor blinks");
+
+        t.lifecycle(Lifecycle::Interrupted);
+        assert!(!t.blinking(), "unfocused window must not request cursor blink frames");
+
+        t.lifecycle(Lifecycle::Resumed);
+        assert!(t.blinking(), "resumed window resumes cursor blink");
+
+        t.lifecycle(Lifecycle::Hidden);
+        assert!(!t.blinking(), "hidden window must not request cursor blink frames");
+
+        t.lifecycle(Lifecycle::Visible);
+        assert!(t.blinking(), "visible window resumes cursor blink");
     }
 }
