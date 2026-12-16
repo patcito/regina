@@ -138,34 +138,51 @@ pub fn set_announce(f: impl Fn() + Send + Sync + 'static) {
     *announcer() = Some(Arc::new(f));
 }
 
-fn visible_set() -> MutexGuard<'static, Option<HashSet<String>>> {
-    static V: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-    V.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+#[derive(Default)]
+struct Visible {
+    /// False before any screen registers visibility (so isolated unit tests still announce).
+    active: bool,
+    /// Primary terminal shown by `terminalFrame`.
+    primary: Option<String>,
+    /// Visible split / floating pane keys shown by `paneLayout` and `paneFrames`.
+    panes: HashSet<String>,
 }
 
-/// Records the terminal key(s) currently shown on screen. Background warm-attached
-/// terminals continue to have their streams applied on the sync thread, but do not wake
-/// the UI main thread with `TOPIC_SCREEN` until they become visible.
-pub fn set_visible(keys: impl IntoIterator<Item = String>) {
-    let set: HashSet<String> = keys.into_iter().collect();
-    *visible_set() = Some(set);
+fn visible_state() -> MutexGuard<'static, Visible> {
+    static V: OnceLock<Mutex<Visible>> = OnceLock::new();
+    V.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Records the primary terminal key shown by `terminalFrame`. Kept separate from
+/// [`set_visible_panes`] so typing in a focused split pane never silences sibling panes.
+pub fn set_visible_primary(key: Option<String>) {
+    let mut v = visible_state();
+    v.active = true;
+    v.primary = key;
+}
+
+/// Records the split / floating pane keys currently visible on screen (empty when unsplit).
+pub fn set_visible_panes(keys: impl IntoIterator<Item = String>) {
+    let mut v = visible_state();
+    v.active = true;
+    v.panes = keys.into_iter().collect();
 }
 
 #[cfg(test)]
 pub fn clear_visible() {
-    *visible_set() = None;
+    *visible_state() = Visible::default();
 }
 
-fn should_announce(visible: Option<&HashSet<String>>, key: &str) -> bool {
-    match visible {
-        None => true,
-        Some(set) => set.contains(key),
+fn should_announce(visible: &Visible, key: &str) -> bool {
+    if !visible.active {
+        return true;
     }
+    visible.primary.as_deref() == Some(key) || visible.panes.contains(key)
 }
 
 fn is_visible(key: &str) -> bool {
-    let v = visible_set();
-    should_announce(v.as_ref(), key)
+    let v = visible_state();
+    should_announce(&v, key)
 }
 
 fn announce() {
@@ -641,20 +658,37 @@ mod tests {
     fn background_terminals_do_not_announce_screen_topic() {
         let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let vis = "sync-vis";
+        let sibling = "sync-sibling";
         let bg = "sync-bg";
         // Before any screen registers visible keys, all terminals announce.
-        assert!(should_announce(None, bg));
-        // Once a screen registers visible keys, only visible terminals announce.
-        let mut set = HashSet::new();
-        set.insert(vis.to_string());
-        assert!(!should_announce(Some(&set), bg), "background terminal must not wake TOPIC_SCREEN");
-        assert!(should_announce(Some(&set), vis), "visible terminal must wake TOPIC_SCREEN");
+        let mut state = Visible::default();
+        assert!(should_announce(&state, bg));
+
+        // Single-pane view: only the primary terminal announces.
+        state.active = true;
+        state.primary = Some(vis.to_string());
+        assert!(!should_announce(&state, bg), "background terminal must not wake TOPIC_SCREEN");
+        assert!(should_announce(&state, vis), "visible terminal must wake TOPIC_SCREEN");
+
+        // Split view: updating primary to `vis` (e.g. on a keystroke) must NOT silence
+        // unfocused visible sibling split pane `sibling`, while background `bg` stays silent.
+        state.panes = [vis.to_string(), sibling.to_string()].into_iter().collect();
+        state.primary = Some(vis.to_string());
+        assert!(should_announce(&state, vis), "focused split pane must wake TOPIC_SCREEN");
+        assert!(should_announce(&state, sibling), "unfocused visible split pane must still wake TOPIC_SCREEN");
+        assert!(!should_announce(&state, bg), "hidden background terminal must stay silent in split view");
+
+        // Leaving split view clears split panes and restores single-pane filtering.
+        state.panes.clear();
+        assert!(should_announce(&state, vis));
+        assert!(!should_announce(&state, sibling), "former split sibling must be silent once unsplit");
 
         // Background terminals still have their queued output applied cleanly by step().
         set_thread(false);
         attach(vis);
         attach(bg);
-        set_visible([vis.to_string()]);
+        set_visible_primary(Some(vis.to_string()));
+        set_visible_panes(std::iter::empty());
         enqueue(bg, StreamEvent::Data(b"bg-output".to_vec()));
         enqueue(vis, StreamEvent::Data(b"vis-output".to_vec()));
         while step().is_some() {}

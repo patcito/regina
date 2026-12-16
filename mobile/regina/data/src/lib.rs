@@ -1534,7 +1534,13 @@ impl Regina {
             "paneLayout" => {
                 core.set_demo(flag(args, 2));
                 core.tick(number(args, 1));
-                pane_layout_value(core, &text(args, 0)).to_value()
+                let layout = pane_layout_value(core, &text(args, 0));
+                if layout.count > 1.0 || !layout.floats.is_empty() {
+                    terminal::sync::set_visible_panes(layout.keys.iter().cloned());
+                } else {
+                    terminal::sync::set_visible_panes(std::iter::empty());
+                }
+                layout.to_value()
             }
             "paneDo" => {
                 core.set_demo(flag(args, 3));
@@ -2459,7 +2465,7 @@ impl Regina {
         let bgs = texts(args, 4);
         let live = answers_live();
         let pane_keys = texts(args, 0);
-        terminal::sync::set_visible(pane_keys.iter().cloned());
+        terminal::sync::set_visible_panes(pane_keys.iter().cloned());
         let mut out = Vec::new();
         for key in pane_keys {
             // Each pane in its tab's, space's or host's theme (themeScopes), else the app's.
@@ -3035,7 +3041,7 @@ impl Regina {
         if source == "terminalFrame" {
             // The frame is asked on every tick and on the network's wake-up:
             // advance the clock so a request's answer, or output, is in it.
-            terminal::sync::set_visible([key.clone()]);
+            terminal::sync::set_visible_primary(Some(key.clone()));
             store.observe_topic(wire::TOPIC_SCREEN);
             store.observe_topic(wire::TOPIC_NET);
             if let Some(now) = args.get(1).and_then(Value::as_number) {
