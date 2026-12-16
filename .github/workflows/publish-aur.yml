@@ -124,19 +124,27 @@ jobs:
                 commit_and_push_aur "$base"
               done
 
-              # 2. Prebuilt -bin AUR packages: regina-core-bin and regina-app-bin
+              # 2. Prebuilt -bin AUR packages: regina-core-bin and regina-app-bin (+ split regina-app-bin-debug)
               for base in regina-core regina-app; do
                 aur_pkg="${base}-bin"
                 asset="${base}-${VERSION}-1-x86_64.pkg.tar.zst"
                 asset_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${asset}"
                 curl -fsSL "$asset_url" -o "/tmp/${asset}"
                 sha256="$(sha256sum "/tmp/${asset}" | awk "{print \$1}")"
+                debug_sha256=""
+                if [ "$base" = "regina-app" ]; then
+                  debug_asset="regina-exact-linux-x86_64-debug.tar.gz"
+                  debug_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${debug_asset}"
+                  curl -fsSL "$debug_url" -o "/tmp/${debug_asset}"
+                  debug_sha256="$(sha256sum "/tmp/${debug_asset}" | awk "{print \$1}")"
+                fi
 
                 prepare_aur_repo "$aur_pkg"
                 sed \
                   -e "s|@@VERSION@@|${VERSION}|g" \
                   -e "s|@@TAG@@|${TAG}|g" \
                   -e "s|@@SHA256@@|${sha256}|g" \
+                  -e "s|@@DEBUG_SHA256@@|${debug_sha256}|g" \
                   "/work/packaging/arch/${aur_pkg}/PKGBUILD.in" > "/tmp/aur-${aur_pkg}/PKGBUILD"
                 commit_and_push_aur "$aur_pkg"
               done

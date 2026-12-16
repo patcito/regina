@@ -186,6 +186,9 @@ jobs:
           tarball="$(ls -1 dist/linux-app/regina-exact-linux-*.tar.gz | head -n 1)"
           test -s "$tarball" || { echo "No regina-exact-linux-*.tar.gz produced" >&2; exit 1; }
           cp "$tarball" "dist/${TAG}/regina-exact-linux-x86_64.tar.gz"
+          debug_tarball="$(ls -1 dist/linux-app/regina-debug-linux-*.tar.gz | head -n 1)"
+          test -s "$debug_tarball" || { echo "No regina-debug-linux-*.tar.gz produced" >&2; exit 1; }
+          cp "$debug_tarball" "dist/${TAG}/regina-exact-linux-x86_64-debug.tar.gz"
 
       - name: Save Exact Linux build cache
         uses: actions/cache/save@v4
@@ -272,6 +275,7 @@ jobs:
               "install.ps1"
               "regina-core.json"
               "regina-exact-linux-x86_64.tar.gz"
+              "regina-exact-linux-x86_64-debug.tar.gz"
               "regina-core-${VERSION}-1-x86_64.pkg.tar.zst"
               "regina-app-${VERSION}-1-x86_64.pkg.tar.zst"
             )
@@ -423,6 +427,7 @@ jobs:
               install.ps1 \
               regina-core.json \
               regina-exact-linux-x86_64.tar.gz \
+              regina-exact-linux-x86_64-debug.tar.gz \
               "$core_pkg" \
               "$app_pkg" \
               regina-core-macos-aarch64.tar.gz \

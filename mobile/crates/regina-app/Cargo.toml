@@ -21,3 +21,7 @@ path = "src/bin/regina-app.rs"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+
+[profile.release]
+debug = "line-tables-only"
+strip = false

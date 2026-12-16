@@ -52,5 +52,6 @@ todo = "warn"
 [profile.release]
 lto = "fat"
 codegen-units = 1
-strip = true
+strip = false
+debug = "line-tables-only"
 panic = "abort"

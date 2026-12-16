@@ -17,7 +17,7 @@
 #
 # The tarball, all owned root:root and sorted for reproducibility (mtime is the
 # commit's), under regina-exact-linux-<sha8>/:
-#   bin/regina-linux   the host, stripped
+#   bin/regina-linux   the host, stripped (detached symbols in -debug.tar.gz)
 #   bin/libregina_gpu.so   the terminal canvas module, which Exact opens from beside the host
 #   bin/regina         a launcher that sets EXACT_SIZE and warns off plain X11
 #   share/applications/com.patcito.regina.desktop
@@ -60,6 +60,7 @@ sha8="$(git -C "$ROOT" rev-parse --short=8 HEAD 2>/dev/null)" || die "no git che
 mtime="$(git -C "$ROOT" log -1 --format=%ct HEAD)"
 name="regina-exact-linux-$sha8"
 tar="$OUT_DIR/$name.tar.gz"
+debug_tar="$OUT_DIR/regina-debug-linux-$sha8.tar.gz"
 sumfile="$tar.sha256"
 pkgbuild_out="$OUT_DIR/$name.PKGBUILD"
 icon="$APP_DIR/assets/icon.png"
@@ -79,7 +80,7 @@ if [ "$DRY_RUN" = 1 ]; then
   fi
   echo "dry-run: stage $name/ as root:root, mtime @$mtime"
   for m in "${members[@]}"; do echo "dry-run:   $name/$m"; done
-  echo "dry-run: strip bin/regina-linux (when strip exists), never bin/libregina_gpu.so (its digest is baked into the host), chmod 755 bin/regina"
+  echo "dry-run: extract build-id detached .debug symbols into $debug_tar, strip bin/regina-linux and bin/regina-app, never strip bin/libregina_gpu.so (its digest is baked into the host), chmod 755 bin/regina"
   echo "dry-run: bin/assets: the app's assets/ folder, which the host reads files like the logo from"
   echo "dry-run: tar -C <stage> --owner=0 --group=0 --numeric-owner --sort=name --mtime=@$mtime -czf $tar $name"
   echo "dry-run: sha256sum -> $sumfile"
@@ -117,7 +118,14 @@ else
   set +e
   REGINA_APP_VERSION="$(regina_version)"; export REGINA_APP_VERSION
   REGINA_GIT_SHA="$(regina_git_sha)"; export REGINA_GIT_SHA
-  in_mobile EXACT_FEEDBACK REGINA_APP_VERSION REGINA_GIT_SHA -- bun --no-env-file regina/exact.mjs linux --json >"$log.json" 2>"$log"
+  # Keep line-table debug symbols, frame pointers, and ELF build-ids in regina-linux
+  # and libregina_gpu.so so detached .debug files work with gdb/perf/eu-stack.
+  CARGO_PROFILE_HOST_DEV_DEBUG=line-tables-only; export CARGO_PROFILE_HOST_DEV_DEBUG
+  CARGO_PROFILE_HOST_DEV_STRIP=none; export CARGO_PROFILE_HOST_DEV_STRIP
+  CARGO_PROFILE_RELEASE_DEBUG=line-tables-only; export CARGO_PROFILE_RELEASE_DEBUG
+  CARGO_PROFILE_RELEASE_STRIP=none; export CARGO_PROFILE_RELEASE_STRIP
+  RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C force-frame-pointers=yes -C link-arg=-Wl,--build-id=sha1"; export RUSTFLAGS
+  in_mobile EXACT_FEEDBACK REGINA_APP_VERSION REGINA_GIT_SHA CARGO_PROFILE_HOST_DEV_DEBUG CARGO_PROFILE_HOST_DEV_STRIP CARGO_PROFILE_RELEASE_DEBUG CARGO_PROFILE_RELEASE_STRIP RUSTFLAGS -- bun --no-env-file regina/exact.mjs linux --json >"$log.json" 2>"$log"
   status=$?
   set -e
   result="$(tail -n 1 "$log.json" 2>/dev/null || true)"
@@ -145,7 +153,10 @@ if [ -n "${REGINA_APP_CLI:-}" ]; then
   cli="$REGINA_APP_CLI"
 else
   note "cargo build --release --bin regina-app (the command line)"
-  in_mobile -- cargo build --release --manifest-path crates/regina-app/Cargo.toml --bin regina-app >"$OUT_DIR/$name.cli.log" 2>&1 \
+  CARGO_PROFILE_RELEASE_DEBUG=line-tables-only; export CARGO_PROFILE_RELEASE_DEBUG
+  CARGO_PROFILE_RELEASE_STRIP=none; export CARGO_PROFILE_RELEASE_STRIP
+  RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C force-frame-pointers=yes -C link-arg=-Wl,--build-id=sha1"; export RUSTFLAGS
+  in_mobile CARGO_PROFILE_RELEASE_DEBUG CARGO_PROFILE_RELEASE_STRIP RUSTFLAGS -- cargo build --release --manifest-path crates/regina-app/Cargo.toml --bin regina-app >"$OUT_DIR/$name.cli.log" 2>&1 \
     || die "building regina-app failed; see $OUT_DIR/$name.cli.log"
   cli="$MOBILE/crates/regina-app/target/release/regina-app"
 fi
@@ -158,13 +169,6 @@ mkdir -p "$pkg/bin" "$pkg/share/applications" "$pkg/share/icons/hicolor/1024x102
 
 note "staging $name/"
 install -m 755 "$binary" "$pkg/bin/regina-linux"
-if command -v strip >/dev/null 2>&1; then
-  note "stripping bin/regina-linux"
-  strip --strip-unneeded "$pkg/bin/regina-linux" 2>/dev/null \
-    || strip "$pkg/bin/regina-linux" \
-    || note "strip failed; keeping the binary as built"
-fi
-chmod 755 "$pkg/bin/regina-linux"
 # The module is copied byte for byte and NEVER stripped: the host opens it only
 # when its sha256 is the one baked into the host binary ("GPU module ...: digest
 # mismatch" otherwise), and a stripped module is a different file. A refused
@@ -172,7 +176,39 @@ chmod 755 "$pkg/bin/regina-linux"
 # stripped). Checked just below, and again after the tarball is written.
 install -m 755 "$gpu" "$pkg/bin/libregina_gpu.so"
 install -m 755 "$cli" "$pkg/bin/regina-app"
-command -v strip >/dev/null 2>&1 && strip --strip-unneeded "$pkg/bin/regina-app" 2>/dev/null || true
+
+# Extract build-id indexed detached .debug files for regina-app-bin-debug before
+# stripping regina-linux and regina-app (libregina_gpu.so is never modified so its
+# baked sha256 stays intact, and its build-id matches its detached .debug file).
+debug_stage="$stage/debug"
+mkdir -p "$debug_stage/usr/lib/debug/.build-id"
+extract_debug() {
+  local elf="$1" bid="" dir="" out=""
+  command -v objcopy >/dev/null 2>&1 && command -v readelf >/dev/null 2>&1 || return 0
+  bid="$(readelf -n "$elf" 2>/dev/null | sed -n 's/.*Build ID: \([0-9a-fA-F]\{6,\}\).*/\1/p' | head -n 1)"
+  [ -n "$bid" ] || return 0
+  dir="$debug_stage/usr/lib/debug/.build-id/${bid:0:2}"
+  out="$dir/${bid:2}.debug"
+  mkdir -p "$dir"
+  if objcopy --only-keep-debug "$elf" "$out" 2>/dev/null; then
+    chmod 644 "$out"
+    note "extracted debug symbols for $(basename "$elf") (build-id $bid)"
+  fi
+}
+extract_debug "$pkg/bin/regina-linux"
+extract_debug "$pkg/bin/libregina_gpu.so"
+extract_debug "$pkg/bin/regina-app"
+
+if command -v strip >/dev/null 2>&1; then
+  note "stripping bin/regina-linux and bin/regina-app (symbols saved in $debug_tar)"
+  strip --strip-unneeded "$pkg/bin/regina-linux" 2>/dev/null \
+    || strip "$pkg/bin/regina-linux" \
+    || note "strip failed on regina-linux; keeping the binary as built"
+  strip --strip-unneeded "$pkg/bin/regina-app" 2>/dev/null \
+    || strip "$pkg/bin/regina-app" \
+    || note "strip failed on regina-app; keeping the binary as built"
+fi
+chmod 755 "$pkg/bin/regina-linux" "$pkg/bin/regina-app"
 gpu_sha="$(sha256sum "$gpu" | awk '{print $1}')"
 grep -aqF "\"sha256\":\"$gpu_sha\"" "$binary" \
   || die "$gpu (sha256 $gpu_sha) is not the GPU module $binary names: the host would refuse it and draw no terminal. Rebuild both together (bun exact.mjs linux twice)."
@@ -459,6 +495,8 @@ chmod 644 "$pkg/README.txt"
 
 note "tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@$mtime -czf $tar $name"
 tar -C "$stage" --owner=0 --group=0 --numeric-owner --sort=name --mtime="@$mtime" -czf "$tar" "$name"
+tar -C "$debug_stage" --owner=0 --group=0 --numeric-owner --sort=name --mtime="@$mtime" -czf "$debug_tar" usr
+tar tzf "$debug_tar" >/dev/null || die "tar tzf cannot read $debug_tar"
 sha="$(sha256sum "$tar" | awk '{print $1}')"
 ( cd "$OUT_DIR" && printf '%s  %s\n' "$sha" "$name.tar.gz" >"$name.tar.gz.sha256" )
 sed "s/@SHA8@/$sha8/g; s/@SHA256@/$sha/g" "$stage/PKGBUILD.in" >"$pkgbuild_out"
