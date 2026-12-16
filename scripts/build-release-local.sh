@@ -144,6 +144,7 @@ echo "==> Building static regina-core (${TAG}, x86_64-unknown-linux-musl, CC=${M
 (
   cd "${ROOT}"
   CC_x86_64_unknown_linux_musl="$MUSL_CC" \
+    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C force-frame-pointers=yes" \
     cargo build --release --locked --target x86_64-unknown-linux-musl --manifest-path server/Cargo.toml -p regina
   bin="server/target/x86_64-unknown-linux-musl/release/regina-core"
   "$bin" --version
@@ -243,6 +244,9 @@ if [ "$UPLOAD" = 1 ]; then
     "${OUT_DIR}/regina-core-${VERSION}-1-x86_64.pkg.tar.zst"
     "${OUT_DIR}/regina-app-${VERSION}-1-x86_64.pkg.tar.zst"
   )
+  if [ -s "${OUT_DIR}/regina-exact-linux-x86_64-debug.tar.gz" ]; then
+    assets+=("${OUT_DIR}/regina-exact-linux-x86_64-debug.tar.gz")
+  fi
   if [ "$LINUX_ONLY" != 1 ]; then
     assets+=(
       "${OUT_DIR}/regina-core-windows-x86_64.zip"
