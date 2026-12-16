@@ -2326,11 +2326,21 @@ impl Regina {
             return;
         }
         let Some(tk) = regina_app::TerminalKey::decode(key) else { return };
-        let view = self.core.terminal(key);
+        let real = self.core.is_paired(&tk.host) && !self.core.demo();
+        if real {
+            if let Some(conn) = self.wire.connection(&tk.host) {
+                if terminal::connection(key) == Some(conn) && !terminal::is_ended(key) {
+                    if let Some((cols, rows)) = terminal::take_warm(key) {
+                        _ = self.core.attach(key, cols, rows);
+                    }
+                    return;
+                }
+            }
+        }
+        let view = self.core.terminal_base(key);
         if !view.exists {
             return;
         }
-        let real = self.core.is_paired(&tk.host) && !self.core.demo();
         if real {
             if !view.connected {
                 return;
@@ -2381,7 +2391,7 @@ impl Regina {
                 terminal::ToCore::Resize(cols, rows) => self.core.resize(key, cols, rows),
             };
         }
-        terminal::paint(key, &screen_vt(&self.core.terminal(key).screen));
+        terminal::paint(key, &screen_vt(&self.core.terminal_base(key).screen));
     }
 
     /// Attaches the terminals of the connected hosts before anyone opens them, a few at a time, so a
@@ -3069,7 +3079,7 @@ impl Regina {
         spans.mark("attach and queue");
         let answer = if source == "terminalMessage" {
             // A tap on a link answers the address to open: a file path is resolved against this terminal's folder.
-            let cwd = self.core.terminal(&key).cwd;
+            let cwd = self.core.terminal_base(&key).cwd;
             (|| {
                 let m = arg_text(args, 1, source)?;
                 if m == "browse-selection" {

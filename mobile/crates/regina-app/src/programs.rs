@@ -10,7 +10,7 @@
 //! the Exact app has no programs file yet.
 
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 const BUILT_IN: &str = include_str!("../defaults/programs.json");
@@ -23,6 +23,32 @@ struct Table {
     interpreters: Vec<String>,
     #[serde(default)]
     programs: BTreeMap<String, Entry>,
+    /// Pre-built lowercased name -> canonical key index (preserving exact
+    /// non-`agent` key > `match` alias > generic `agent` precedence).
+    #[serde(skip)]
+    index: HashMap<String, String>,
+}
+
+impl Table {
+    fn build_index(&mut self) {
+        self.index.clear();
+        // 1. `match` aliases first (first BTreeMap entry wins, matching `.iter().find()`).
+        for (k, e) in &self.programs {
+            for alias in &e.also {
+                self.index.entry(alias.to_lowercase()).or_insert_with(|| k.clone());
+            }
+        }
+        // 2. Explicit non-`agent` keys win over any `match` alias.
+        for k in self.programs.keys() {
+            if k != "agent" {
+                self.index.insert(k.to_lowercase(), k.clone());
+            }
+        }
+        // 3. Generic `agent` fallback yields to any `match` alias (e.g. Cursor's CLI `agent`).
+        if self.programs.contains_key("agent") {
+            self.index.entry("agent".to_string()).or_insert_with(|| "agent".to_string());
+        }
+    }
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -61,7 +87,11 @@ pub struct Program {
 
 fn table() -> &'static Table {
     static T: OnceLock<Table> = OnceLock::new();
-    T.get_or_init(|| serde_json::from_str(BUILT_IN).expect("defaults/programs.json"))
+    T.get_or_init(|| {
+        let mut t: Table = serde_json::from_str(BUILT_IN).expect("defaults/programs.json");
+        t.build_index();
+        t
+    })
 }
 
 /// How a terminal shows: from the agent's own report (`app`), else the program it runs (`argv`).
@@ -148,17 +178,18 @@ fn powershell_words(line: &str) -> Option<Vec<String>> {
 }
 
 fn find<'a>(t: &'a Table, name: &str) -> Option<(&'a str, &'a Entry)> {
-    let lower = name.to_lowercase();
-    let by_key = t.programs.iter().find(|(k, _)| k.as_str() == name || k.to_lowercase() == lower);
-    let by_match = t.programs.iter().find(|(_, e)| e.also.iter().any(|a| a == name || a.to_lowercase() == lower));
-    // An explicit key wins, except the generic `agent` fallback, which yields to a
-    // `match` (Cursor's CLI process is named `agent`).
-    match (by_key, by_match) {
-        (Some((k, _)), Some((mk, me))) if k.as_str() == "agent" => Some((mk.as_str(), me)),
-        (Some((k, e)), _) => Some((k.as_str(), e)),
-        (None, Some((k, e))) => Some((k.as_str(), e)),
-        (None, None) => None,
+    // Fast exact-key match (except generic `agent`, which yields to a `match` alias like Cursor's `agent`).
+    if name != "agent" {
+        if let Some((k, e)) = t.programs.get_key_value(name) {
+            return Some((k.as_str(), e));
+        }
     }
+    let canonical = if name.is_ascii() && !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        t.index.get(name)?
+    } else {
+        t.index.get(&name.to_lowercase())?
+    };
+    t.programs.get_key_value(canonical).map(|(k, e)| (k.as_str(), e))
 }
 
 fn resolve(t: &Table, app: Option<&str>, argv: &[String]) -> Program {
@@ -331,5 +362,33 @@ mod tests {
         for f in icon_files() {
             assert!(dir.join(&f).is_file(), "{f} not in {}", dir.display());
         }
+    }
+
+    #[test]
+    fn lookup_index_preserves_case_insensitivity_and_precedence() {
+        // Case-insensitive exact keys and aliases.
+        assert_eq!(key(Some("CLAUDE"), &[]), "claude");
+        assert_eq!(key(Some("Claude-Code"), &[]), "claude");
+        assert_eq!(key(None, &["NVIM"]), "nvim");
+        assert_eq!(key(None, &["VI"]), "vim");
+        // Generic `agent` yields to Cursor's `match: ["agent", ...]` alias regardless of case.
+        assert_eq!(key(Some("AGENT"), &[]), "cursor");
+        assert_eq!(key(None, &["Agent"]), "cursor");
+        // Exact non-`agent` key wins over an alias of the same name.
+        let mut custom = Table::default();
+        custom.programs.insert(
+            "alpha".into(),
+            Entry { name: Some("Alpha".into()), also: vec!["beta".into()], ..Default::default() },
+        );
+        custom.programs.insert(
+            "beta".into(),
+            Entry { name: Some("Beta".into()), also: vec!["gamma".into()], ..Default::default() },
+        );
+        custom.programs.insert("agent".into(), Entry { name: Some("Generic".into()), ..Default::default() });
+        custom.build_index();
+        assert_eq!(find(&custom, "beta").map(|(k, _)| k), Some("beta"));
+        assert_eq!(find(&custom, "BETA").map(|(k, _)| k), Some("beta"));
+        assert_eq!(find(&custom, "GAMMA").map(|(k, _)| k), Some("beta"));
+        assert_eq!(find(&custom, "agent").map(|(k, _)| k), Some("agent"));
     }
 }

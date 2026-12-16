@@ -233,6 +233,11 @@ pub trait Backend {
     }
     /// The connected host's workspaces with their terminals, in the core's order.
     fn workspaces(&self, host: &str) -> Vec<Workspace>;
+    /// Monotonic revision of `workspaces(host)` when tracked by the backend;
+    /// `None` means unknown (callers should treat as changed).
+    fn workspaces_rev(&self, _host: &str) -> Option<u64> {
+        None
+    }
     fn server_info(&self, host: &str) -> Option<ServerInfo>;
     fn diagnostics(&self, host: &str) -> Diagnostics;
     /// Asks the core to attach `key` at `cols` x `rows`. With a real client

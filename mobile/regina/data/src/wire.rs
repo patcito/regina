@@ -176,6 +176,10 @@ impl ClientPort for Wire {
         }
     }
 
+    fn workspaces_rev(&self, conn: Connection) -> Option<u64> {
+        Some(self.with(|net| net.workspaces_rev(conn)))
+    }
+
     fn workspaces(&self, conn: Connection) -> Vec<Workspace> {
         let rev = self.with(|net| net.workspaces_rev(conn));
         if rev == 0 {

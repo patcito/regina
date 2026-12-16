@@ -257,6 +257,10 @@ pub trait ClientPort {
     fn state(&self, conn: Connection) -> PortState;
     /// The workspaces with their terminals, already in the app's model.
     fn workspaces(&self, conn: Connection) -> Vec<Workspace>;
+    /// Monotonic revision of `workspaces(conn)` when tracked; `None` means unknown.
+    fn workspaces_rev(&self, _conn: Connection) -> Option<u64> {
+        None
+    }
     /// The client's event history, newest last, as log lines.
     fn history(&self, conn: Connection) -> Vec<String>;
     /// The address and transport that last completed a handshake, when the
@@ -346,6 +350,8 @@ struct Link {
     statuses: BTreeMap<String, Status>,
     /// Each terminal's newest notice number, to tell a new one.
     notices: BTreeMap<String, u64>,
+    /// Last `ClientPort::workspaces_rev` polled for status/notice/topology diffs.
+    last_workspaces_rev: Option<u64>,
     /// Terminals whose attach reply landed.
     attached: BTreeSet<String>,
     /// Our numbered requests in flight.
@@ -591,6 +597,7 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             state: ConnectionState::Connecting,
             statuses: BTreeMap::new(),
             notices: BTreeMap::new(),
+            last_workspaces_rev: None,
             attached: BTreeSet::new(),
             pending: BTreeMap::new(),
             last_logged: None,
@@ -637,6 +644,15 @@ impl<C: ClientPort> Backend for RealBackend<C> {
     fn last_good(&self, host: &str) -> Option<(String, Transport)> {
         let conn = self.links.get(host)?.conn?;
         self.client.last_good(conn)
+    }
+
+    fn workspaces_rev(&self, host: &str) -> Option<u64> {
+        let l = self.links.get(host)?;
+        if !l.state.is_connected() || !l.machines.is_empty() {
+            return None;
+        }
+        let conn = l.conn?;
+        self.client.workspaces_rev(conn)
     }
 
     fn workspaces(&self, host: &str) -> Vec<Workspace> {
@@ -1178,8 +1194,14 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                 link.last_logged = Some(newest.clone());
             }
             if !link.state.is_connected() {
+                link.last_workspaces_rev = None;
                 continue;
             }
+            let ws_rev = self.client.workspaces_rev(conn);
+            if ws_rev.is_some() && link.last_workspaces_rev == ws_rev {
+                continue;
+            }
+            link.last_workspaces_rev = ws_rev;
             let workspaces = self.client.workspaces(conn);
             let mut now: BTreeMap<String, Status> = BTreeMap::new();
             let mut notices: BTreeMap<String, u64> = BTreeMap::new();
@@ -2081,5 +2103,87 @@ mod tests {
         let gone = app.terminal(&key2);
         assert_eq!(gone.pending, "", "the reply will never come: no endless Attaching…");
         assert!(gone.offline.contains("line is dead"), "{}", gone.offline);
+    }
+
+    #[test]
+    fn tick_skips_workspaces_clone_when_rev_unchanged() {
+        use std::cell::Cell;
+
+        struct RevPort {
+            inner: FakeClient,
+            rev: Rc<Cell<u64>>,
+            reads: Rc<Cell<usize>>,
+        }
+        impl ClientPort for RevPort {
+            fn dial(&mut self, host: &ClientHost) -> Connection {
+                self.inner.dial(host)
+            }
+            fn hang_up(&mut self, conn: Connection) {
+                self.inner.hang_up(conn)
+            }
+            fn reconnect(&mut self, conn: Connection) {
+                self.inner.reconnect(conn)
+            }
+            fn state(&self, conn: Connection) -> PortState {
+                self.inner.state(conn)
+            }
+            fn workspaces_rev(&self, _conn: Connection) -> Option<u64> {
+                Some(self.rev.get())
+            }
+            fn workspaces(&self, conn: Connection) -> Vec<Workspace> {
+                self.reads.set(self.reads.get() + 1);
+                self.inner.workspaces(conn)
+            }
+            fn history(&self, conn: Connection) -> Vec<String> {
+                self.inner.history(conn)
+            }
+            fn traffic(&self, conn: Connection) -> (u64, u64) {
+                self.inner.traffic(conn)
+            }
+            fn request(&mut self, conn: Connection, request: PortRequest) -> Result<u64, String> {
+                self.inner.request(conn, request)
+            }
+            fn take(&mut self) -> Vec<(Connection, PortEvent)> {
+                self.inner.take()
+            }
+            fn name(&self) -> &'static str {
+                "rev-port"
+            }
+        }
+
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        shared.borrow_mut().state = Some(connected(&["regina_echo"]));
+        let rev = Rc::new(Cell::new(1));
+        let reads = Rc::new(Cell::new(0));
+        let port = RevPort { inner: FakeClient(shared.clone()), rev: rev.clone(), reads: reads.clone() };
+        let mut app = crate::core::AppCore::new(Box::new(RealBackend::new(port)));
+        let _host = app
+            .pair(
+                crate::pairing::PairingInfo {
+                    address: "127.0.0.1".into(),
+                    port: 4433,
+                    cert_sha256: "00".repeat(32),
+                    token: "tok".into(),
+                    name: "rev-host".into(),
+                    tcp_address: String::new(),
+                    quic: vec![],
+                    tcp: vec![],
+                    core_id: String::new(),
+                },
+                false,
+            )
+            .unwrap();
+        app.tick(1.0);
+        let after_first = reads.get();
+        assert!(after_first > 0, "first tick must populate last_rows");
+
+        app.tick(2.0);
+        app.tick(3.0);
+        app.tick(4.0);
+        assert_eq!(reads.get(), after_first, "unchanged workspaces_rev must skip workspaces() in tick");
+
+        rev.set(2);
+        app.tick(5.0);
+        assert!(reads.get() > after_first, "new workspaces_rev must refresh last_rows");
     }
 }

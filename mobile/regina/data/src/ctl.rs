@@ -281,7 +281,7 @@ fn ls(core: &AppCore, view: &View) -> Value {
                                 .terminals
                                 .iter()
                                 .map(|k| {
-                                    let v = core.terminal(k);
+                                    let v = core.terminal_base(k);
                                     json!({
                                         "terminal": k.split_once('~').map_or(k.as_str(), |(_, id)| id),
                                         "key": k,
