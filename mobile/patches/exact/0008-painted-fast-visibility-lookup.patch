@@ -1,0 +1,157 @@
+Avoid constructing full Presented structs during paint visibility checks.
+
+`visibility::paints_with` and `revealed_with` walk every ancestor of every
+painted node calling `presented(id).visibility`. For nodes without an active
+motion override, `Host::presented` builds and copies a full `Presented` struct
+via `Presented::from_style_for` only to read `visibility: None`.
+
+Scope the active visibility overrides from `host.presented_map()` during paint
+passes so `paints_with` checks only the override map (zero `Presented` copies
+and zero heap allocations when no visibility transition is running).
+
+diff --git a/host/painted/src/content_region/presenter.rs b/host/painted/src/content_region/presenter.rs
+index f34eb477..9ea7c4bf 100644
+--- a/host/painted/src/content_region/presenter.rs
++++ b/host/painted/src/content_region/presenter.rs
+@@ -292,6 +292,7 @@ impl<D: DataSource> Presenter<D> {
+         // that picture's claims.
+         let css_scroll = model_scroll.as_ref().unwrap_or(&self.scroll);
+         let host = &self.host;
++        let _vis = crate::paint::VisibilityScope::enter(host.presented_map());
+         let presented = |id: ViewId| host.presented(id);
+         let memo = std::cell::RefCell::new(crate::navigation::HiddenMemo::default());
+         let scene = Scene {
+diff --git a/host/painted/src/paint.rs b/host/painted/src/paint.rs
+index 7775ee21..115e16e0 100644
+--- a/host/painted/src/paint.rs
++++ b/host/painted/src/paint.rs
+@@ -62,7 +62,7 @@ mod visibility;
+ #[cfg(test)]
+ pub(crate) use visibility::revealed;
+ mod ground;
+-pub(crate) use visibility::{accent_of, accent_scope, paints, paints_with, tree_accent_scope};
++pub(crate) use visibility::{accent_of, accent_scope, paints, paints_with, tree_accent_scope, VisibilityScope};
+ pub(crate) mod look;
+ pub use look::page_color;
+ pub(crate) mod material;
+diff --git a/host/painted/src/paint/visibility.rs b/host/painted/src/paint/visibility.rs
+index d2c99c41..9b6790a1 100644
+--- a/host/painted/src/paint/visibility.rs
++++ b/host/painted/src/paint/visibility.rs
+@@ -2,6 +2,40 @@
+ //! ghost, what the ghost reveals, and inherited walk properties carried down
+ //! the tree so children do not walk ancestors on every frame.
+ use exact_kernel::{ColorValue, Kernel, NodeRef, PointerEvents, StyleId, ViewId, Visibility};
++use std::cell::RefCell;
++use std::collections::BTreeMap;
++
++thread_local! {
++    /// Active presented `visibility` overrides for the current paint pass.
++    /// `None` falls back to calling `presented(id).visibility`; `Some(map)` avoids
++    /// constructing/copying a full `Presented` struct on every ancestor walk.
++    static VISIBILITY_SCOPE: RefCell<Option<BTreeMap<ViewId, Visibility>>> = const { RefCell::new(None) };
++}
++
++/// Scopes fast `visibility` override lookup for `paints_with` / `revealed_with` during a paint pass.
++pub(crate) struct VisibilityScope {
++    prev: Option<BTreeMap<ViewId, Visibility>>,
++}
++
++impl VisibilityScope {
++    pub(crate) fn enter(presented: &BTreeMap<ViewId, super::Presented>) -> Self {
++        let mut map = BTreeMap::new();
++        for (&id, p) in presented {
++            if let Some(v) = p.visibility {
++                map.insert(id, v);
++            }
++        }
++        let prev = VISIBILITY_SCOPE.with(|s| s.borrow_mut().replace(map));
++        Self { prev }
++    }
++}
++
++impl Drop for VisibilityScope {
++    fn drop(&mut self) {
++        let prev = self.prev.take();
++        VISIBILITY_SCOPE.with(|s| *s.borrow_mut() = prev);
++    }
++}
+ 
+ /// Inherited visibility, pointer-events, and accent color propagated down the
+ /// paint walk from a verified parent node.
+@@ -83,6 +117,23 @@ pub(crate) fn paints_with(
+     match reveal {
+         Some(root) => revealed_with(kernel, Some(presented), id, root),
+         None => {
++            let fast = VISIBILITY_SCOPE.with(|s| {
++                let guard = s.borrow();
++                let map = guard.as_ref()?;
++                Some(if map.is_empty() {
++                    kernel.effective_visibility(id, |_| None) == Visibility::Visible
++                } else {
++                    let arena = kernel.arena();
++                    kernel.effective_visibility(id, |key| {
++                        arena
++                            .resolve(key)
++                            .and_then(|slot| map.get(&arena.local_id(slot)).copied())
++                    }) == Visibility::Visible
++                })
++            });
++            if let Some(v) = fast {
++                return v;
++            }
+             let arena = kernel.arena();
+             kernel.effective_visibility(id, |key| {
+                 arena
+@@ -139,7 +190,18 @@ fn revealed_with(
+         if local == root {
+             return true;
+         }
+-        if let Some(v) = presented.and_then(|p| p(local).visibility) {
++        if let Some(v) = if presented.is_some() {
++            VISIBILITY_SCOPE.with(|s| {
++                let guard = s.borrow();
++                match guard.as_ref() {
++                    Some(map) => Some(map.get(&local).copied()),
++                    None => None,
++                }
++            })
++            .unwrap_or_else(|| presented.and_then(|p| p(local).visibility))
++        } else {
++            None
++        } {
+             return v == exact_kernel::Visibility::Visible;
+         }
+         let style = arena.style(slot);
+diff --git a/host/painted/src/presenter/images.rs b/host/painted/src/presenter/images.rs
+index 04676ee5..e6ee2e66 100644
+--- a/host/painted/src/presenter/images.rs
++++ b/host/painted/src/presenter/images.rs
+@@ -260,6 +260,7 @@ impl<D: DataSource> Presenter<D> {
+             let host = &self.host;
+             let memo = std::cell::RefCell::new(crate::navigation::HiddenMemo::default());
+             let hidden = |id: ViewId| host.route_hidden_memo(id, shows, &mut memo.borrow_mut());
++            let _vis = crate::paint::VisibilityScope::enter(host.presented_map());
+             let presented = |id: ViewId| host.presented(id);
+             let clips = |id: ViewId| host.presented_clip(id);
+             let scroll = override_scroll.unwrap_or(&self.scroll);
+diff --git a/host/painted/src/presenter/stage/zoom.rs b/host/painted/src/presenter/stage/zoom.rs
+index 5f6dddee..bb337235 100644
+--- a/host/painted/src/presenter/stage/zoom.rs
++++ b/host/painted/src/presenter/stage/zoom.rs
+@@ -347,6 +347,7 @@ impl<D: DataSource> Presenter<D> {
+         let scroll = displaced.as_ref().or(model.as_ref());
+         let shows = beneath.map_or_else(|| self.stage_shows(), |b| vec![b]);
+         let (host, roots) = (&self.host, self.host.roots());
++        let _vis = crate::paint::VisibilityScope::enter(host.presented_map());
+         let scene = Scene {
+             kernel: host.kernel(),
+             roots: &roots,
+@@ -401,6 +402,7 @@ impl<D: DataSource> Presenter<D> {
+             .then(|| self.displaced_scroll(&self.scroll))
+             .flatten();
+         let host = &self.host;
++        let _vis = crate::paint::VisibilityScope::enter(host.presented_map());
+         let roots = host.roots();
+         let hidden = |id| match shows.is_empty() {
+             true => host.route_visibility(id).0,

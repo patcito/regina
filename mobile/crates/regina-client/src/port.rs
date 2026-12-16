@@ -328,6 +328,14 @@ impl Network {
         self.client(conn).map(|c| c.workspaces()).unwrap_or_default()
     }
 
+    pub fn workspaces_rev(&self, conn: ConnId) -> u64 {
+        self.client(conn).map(|c| c.workspaces_rev()).unwrap_or(0)
+    }
+
+    pub fn history_rev(&self, conn: ConnId) -> u64 {
+        self.client(conn).map(|c| c.history_rev()).unwrap_or(0)
+    }
+
     /// What happened since the last call.
     pub fn drain(&self) -> Vec<(ConnId, PortEvent)> {
         let mut events = self.shared.events.lock().unwrap();
@@ -601,5 +609,12 @@ mod tests {
             matches!(&events.last().unwrap().1, PortEvent::Core { data, .. } if *data == serde_json::json!(MAX_QUEUED_EVENTS * 2 - 1))
         );
         assert!(events.iter().any(|(_, e)| matches!(e, PortEvent::State(_))));
+    }
+
+    #[test]
+    fn unknown_connection_revisions_are_zero() {
+        let net = Network::default();
+        assert_eq!(net.workspaces_rev(999), 0);
+        assert_eq!(net.history_rev(999), 0);
     }
 }

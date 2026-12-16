@@ -87,6 +87,10 @@ struct Inner {
     terminals: Vec<TerminalInfo>,
     layout: Value,
     history: VecDeque<LoggedEvent>,
+    /// Bumped whenever `terminals` or `layout` changes so callers can cache derived workspace views.
+    workspaces_rev: u64,
+    /// Bumped whenever `history` appends an event so callers can skip re-formatting unchanged logs.
+    history_rev: u64,
 }
 
 /// One attachment's bookkeeping, shared by its handle and the client thread.
@@ -136,6 +140,7 @@ impl Shared {
                 inner.history.pop_front();
             }
             inner.history.push_back(LoggedEvent { at_ms: model::now_ms(), event: event.clone() });
+            inner.history_rev = inner.history_rev.wrapping_add(1).max(1);
         }
         if let Some(listener) = self.listener.read().unwrap().as_ref() {
             listener(&event);
@@ -208,6 +213,8 @@ impl Client {
                 terminals: Vec::new(),
                 layout: Value::Null,
                 history: VecDeque::new(),
+                workspaces_rev: 1,
+                history_rev: 1,
             }),
             listener: RwLock::new(None),
             slots: Mutex::new(HashMap::new()),
@@ -261,6 +268,16 @@ impl Client {
             })
             .expect("spawn the client thread");
         Client { shared, cmd, thread: Mutex::new(Some(thread)) }
+    }
+
+    /// Monotonic revision bumped whenever `terminals` or `layout` changes.
+    pub fn workspaces_rev(&self) -> u64 {
+        self.shared.inner.lock().unwrap().workspaces_rev
+    }
+
+    /// Monotonic revision bumped whenever `history` appends a new event.
+    pub fn history_rev(&self) -> u64 {
+        self.shared.inner.lock().unwrap().history_rev
     }
 
     fn blocking<T>(&self, timeout: Duration, make: impl FnOnce(mpsc::Sender<Result<T>>) -> Cmd) -> Result<T> {
@@ -1689,7 +1706,9 @@ impl<'a> Session<'a> {
             Pending::Layout => {
                 // A core without doc.get, or no layout written: no desktop spaces.
                 let layout = result.ok().map(|r| r["value"].clone()).unwrap_or(Value::Null);
-                self.shared.inner.lock().unwrap().layout = layout;
+                let mut inner = self.shared.inner.lock().unwrap();
+                inner.layout = layout;
+                inner.workspaces_rev = inner.workspaces_rev.wrapping_add(1).max(1);
                 self.shared.emit(Event::Workspaces);
             }
             Pending::Attach { id, epoch, resumed, reply } => {
@@ -1773,7 +1792,9 @@ impl<'a> Session<'a> {
 
     fn publish_terminals(&self) {
         let live = self.terminals.live();
-        self.shared.inner.lock().unwrap().terminals = live;
+        let mut inner = self.shared.inner.lock().unwrap();
+        inner.terminals = live;
+        inner.workspaces_rev = inner.workspaces_rev.wrapping_add(1).max(1);
         self.shared.emit(Event::Terminals);
         self.shared.emit(Event::Workspaces);
     }

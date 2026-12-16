@@ -48,6 +48,12 @@ pub struct Wire {
     net: Arc<Mutex<Network>>,
     /// The host each connection belongs to, so a terminal's key can be built.
     hosts: Arc<Mutex<HashMap<ConnId, String>>>,
+    /// Cached `regina_app::model::Workspace` list per connection, keyed by `Client::workspaces_rev()`.
+    /// Avoids cloning `TerminalInfo` (and its `raw: serde_json::Value` `BTreeMap`) and re-running
+    /// `programs::of` on every tick / terminal frame when neither layout nor terminals changed.
+    workspaces_cache: Arc<Mutex<HashMap<ConnId, (u64, Vec<Workspace>)>>>,
+    /// Cached formatted history lines per connection, keyed by `Client::history_rev()`.
+    history_cache: Arc<Mutex<HashMap<ConnId, (u64, Vec<String>)>>>,
 }
 
 impl Wire {
@@ -61,7 +67,12 @@ impl Wire {
                 regina_client::port::Wake::Terminal => TOPIC_SCREEN,
             })
         });
-        Wire { net: Arc::new(Mutex::new(net)), hosts: Arc::new(Mutex::new(HashMap::new())) }
+        Wire {
+            net: Arc::new(Mutex::new(net)),
+            hosts: Arc::new(Mutex::new(HashMap::new())),
+            workspaces_cache: Arc::new(Mutex::new(HashMap::new())),
+            history_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     fn with<T>(&self, f: impl FnOnce(&Network) -> T) -> T {
@@ -148,6 +159,8 @@ impl ClientPort for Wire {
     fn hang_up(&mut self, conn: Connection) {
         self.with(|net| net.hang_up(conn));
         self.hosts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&conn);
+        self.workspaces_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&conn);
+        self.history_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&conn);
     }
 
     fn reconnect(&mut self, conn: Connection) {
@@ -164,11 +177,39 @@ impl ClientPort for Wire {
     }
 
     fn workspaces(&self, conn: Connection) -> Vec<Workspace> {
-        self.with(|net| net.workspaces(conn)).into_iter().map(workspace).collect()
+        let rev = self.with(|net| net.workspaces_rev(conn));
+        if rev == 0 {
+            return Vec::new();
+        }
+        {
+            let cache = self.workspaces_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_rev, cached)) = cache.get(&conn) {
+                if *cached_rev == rev {
+                    return cached.clone();
+                }
+            }
+        }
+        let fresh: Vec<Workspace> = self.with(|net| net.workspaces(conn)).into_iter().map(workspace).collect();
+        let mut cache = self.workspaces_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(conn, (rev, fresh.clone()));
+        fresh
     }
 
     fn history(&self, conn: Connection) -> Vec<String> {
-        self.with(|net| net.client(conn))
+        let rev = self.with(|net| net.history_rev(conn));
+        if rev == 0 {
+            return Vec::new();
+        }
+        {
+            let cache = self.history_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_rev, cached)) = cache.get(&conn) {
+                if *cached_rev == rev {
+                    return cached.clone();
+                }
+            }
+        }
+        let fresh: Vec<String> = self
+            .with(|net| net.client(conn))
             .map(|c| {
                 // The newest 200: the backend logs what follows the last line
                 // it logged, so the oldest ones would freeze the log.
@@ -176,7 +217,10 @@ impl ClientPort for Wire {
                 let from = all.len().saturating_sub(200);
                 all[from..].iter().map(|e| format!("{} {}", e.at_ms, e.event)).collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let mut cache = self.history_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(conn, (rev, fresh.clone()));
+        fresh
     }
 
     fn last_good(&self, conn: Connection) -> Option<(String, Transport)> {
@@ -401,3 +445,27 @@ pub fn stream_event(event: TermStream) -> Option<regina_terminal::StreamEvent> {
 
 /// The attach history the canvas asks for (the client's default).
 pub const ATTACH_HISTORY: u32 = 1000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspaces_and_history_cache_evicts_on_hang_up() {
+        let mut wire = Wire::new(Native::default());
+        let conn = 42;
+        wire.workspaces_cache.lock().unwrap().insert(conn, (7, vec![]));
+        wire.history_cache.lock().unwrap().insert(conn, (9, vec!["100 connected".into()]));
+        assert!(wire.workspaces_cache.lock().unwrap().contains_key(&conn));
+        assert!(wire.history_cache.lock().unwrap().contains_key(&conn));
+
+        // Unknown connection returns empty without panicking.
+        assert!(wire.workspaces(999).is_empty());
+        assert!(wire.history(999).is_empty());
+
+        // Hanging up evicts cached entries for that connection.
+        wire.hang_up(conn);
+        assert!(!wire.workspaces_cache.lock().unwrap().contains_key(&conn));
+        assert!(!wire.history_cache.lock().unwrap().contains_key(&conn));
+    }
+}
