@@ -387,7 +387,7 @@ if group client; then
     wrap env ZIG="$zig" bash -c 'cd .. && cargo build --locked --manifest-path server/Cargo.toml -p regina 2>&1'
   expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 17 passed" -- \
     wrap bash -c 'cd ../shared && cargo test --locked -p regina-wire 2>&1'
-  expect "regina-client: unit tests" 0 "test result: ok. 40 passed" -- \
+  expect "regina-client: unit tests" 0 "test result: ok. 41 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --lib
   expect "regina-client vs regina-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure, address lists, typed exec" 0 "test result: ok. 15 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test core
