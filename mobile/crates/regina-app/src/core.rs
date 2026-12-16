@@ -739,6 +739,13 @@ pub struct AppCore {
     /// showing while the host is away (a reconnect, a lost network), instead
     /// of claiming the session closed.
     last_rows: BTreeMap<String, SessionRow>,
+    /// Last `Backend::workspaces_rev` incorporated into `last_rows` per host, so
+    /// `tick` skips re-cloning `workspaces` and re-resolving every terminal row
+    /// when nothing on that host changed.
+    last_rows_rev: BTreeMap<HostId, u64>,
+    /// Whether each host's cached `last_rows_rev` snapshot contains any remote-machine
+    /// terminals (`name/tN`), so `poll_machines` avoids re-cloning `workspaces`.
+    last_rows_has_machines: BTreeMap<HostId, bool>,
     /// The last terminal a create made (`host~terminal`), once its answer came.
     created: String,
     /// Tabs shown zoomed (`host/tab`): the focused pane fills the area. A view choice, not part of the document.
@@ -839,6 +846,8 @@ impl AppCore {
             failed: BTreeMap::new(),
             stream: Vec::new(),
             last_rows: BTreeMap::new(),
+            last_rows_rev: BTreeMap::new(),
+            last_rows_has_machines: BTreeMap::new(),
             created: String::new(),
             zoomed: BTreeSet::new(),
             settled: BTreeSet::new(),
@@ -1613,18 +1622,32 @@ impl AppCore {
         // the next time the host is away.
         for h in self.all_configs() {
             if !self.backend().state(&h.id).is_connected() {
+                self.last_rows_rev.remove(&h.id);
+                self.last_rows_has_machines.remove(&h.id);
+                continue;
+            }
+            let rev = self.backend().workspaces_rev(&h.id);
+            if rev.is_some() && self.last_rows_rev.get(&h.id).copied() == rev {
                 continue;
             }
             let prefix = TerminalKey::new(h.id.clone(), "").encode();
             let mut seen = BTreeSet::new();
+            let mut has_machines = false;
             for w in self.backend().workspaces(&h.id) {
                 for t in &w.terminals {
+                    if t.id.contains('/') {
+                        has_machines = true;
+                    }
                     let row = self.row(&h, &w.name, t, now);
                     seen.insert(row.key.clone());
                     self.last_rows.insert(row.key.clone(), row);
                 }
             }
             self.last_rows.retain(|k, _| !k.starts_with(&prefix) || seen.contains(k));
+            if let Some(r) = rev {
+                self.last_rows_rev.insert(h.id.clone(), r);
+                self.last_rows_has_machines.insert(h.id.clone(), has_machines);
+            }
         }
     }
 
@@ -1780,8 +1803,19 @@ impl AppCore {
                 continue;
             }
             let stale = book.asked_at <= 0.0 || now - book.asked_at >= MIRROR_LIST_MS;
-            if !screen && !(stale && self.backend().workspaces(&c.id).iter().any(|w| w.terminals.iter().any(|t| t.id.contains('/')))) {
-                continue;
+            if !screen {
+                if !stale {
+                    continue;
+                }
+                let rev = self.backend().workspaces_rev(&c.id);
+                let has_machines = if rev.is_some() && self.last_rows_rev.get(&c.id).copied() == rev {
+                    self.last_rows_has_machines.get(&c.id).copied().unwrap_or(false)
+                } else {
+                    self.backend().workspaces(&c.id).iter().any(|w| w.terminals.iter().any(|t| t.id.contains('/')))
+                };
+                if !has_machines {
+                    continue;
+                }
             }
             let book = self.machine_books.entry(c.id.clone()).or_default();
             book.asked_at = now.max(1.0);
@@ -2566,7 +2600,9 @@ impl AppCore {
         }
     }
 
-    fn terminal_base(&self, key_text: &str) -> TerminalView {
+    /// Base terminal view (existence, connection state, title, cwd, status, screen)
+    /// without computing sidebar `spaces()` / `space_neighbours()`.
+    pub fn terminal_base(&self, key_text: &str) -> TerminalView {
         let missing = |key: &str| TerminalView {
             key: key.to_string(),
             exists: false,
