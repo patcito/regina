@@ -1,0 +1,98 @@
+Coalesce pending GPU SurfaceUpdates per live view in Runner and Surfaces::take_updates.
+
+When a terminal streams rapid output between frames, multiple commits push
+SurfaceUpdate entries for the same canvas view before the next display frame
+runs Surfaces::sync. Previously both Runner::bind_gpu_inputs and
+Surfaces::take_updates retained every intermediate SurfaceUpdate, causing
+Surfaces::sync to serialize JSON, invoke gpu_bind_at, parse JSON bindings, and
+decode/diff/drop full terminal Frames dozens or hundreds of times in a single
+frame for superseded snapshots that are never rendered.
+
+Coalesce pending SurfaceUpdates by view in Runner::push_surface_update and
+coalesce queued + newly taken updates via latest_in_mount_order in
+Surfaces::take_updates so each live canvas binds at most once per frame with
+its latest arguments.
+
+diff --git a/host/painted/src/surfaces/tier.rs b/host/painted/src/surfaces/tier.rs
+index a24874d4..482d8828 100644
+--- a/host/painted/src/surfaces/tier.rs
++++ b/host/painted/src/surfaces/tier.rs
+@@ -108,7 +108,7 @@ impl Surfaces {
+     ) -> Vec<exact_runner::SurfaceUpdate> {
+         let mut updates = std::mem::take(&mut self.queued);
+         updates.extend(host.take_surface_updates());
+-        updates
++        latest_in_mount_order(updates, |view| host.kernel().node(view).is_some())
+     }
+     /// `prefer gpu-tier`: the drive's tier, which every module takes unless
+     /// `each` names its own (a refused `prefer` puts each back so); each makes
+diff --git a/runner/src/runner/surface_colors.rs b/runner/src/runner/surface_colors.rs
+index 89e3bcab..13c751f0 100644
+--- a/runner/src/runner/surface_colors.rs
++++ b/runner/src/runner/surface_colors.rs
+@@ -22,9 +22,19 @@ impl Bindings {
+ }
+ 
+ impl<D: DataSource> Runner<D> {
++    fn push_surface_update(&mut self, update: SurfaceUpdate) {
++        if let Some(existing) = self.surfaces.iter_mut().find(|u| u.view == update.view) {
++            *existing = update;
++        } else {
++            self.surfaces.push(update);
++        }
++    }
++
+     pub(super) fn bind_gpu_inputs(&mut self, updates: Vec<SurfaceUpdate>) {
+         if self.surface_colors.is_empty() && updates.iter().all(|u| u.colors.is_empty()) {
+-            self.surfaces.extend(updates);
++            for update in updates {
++                self.push_surface_update(update);
++            }
+             return;
+         }
+         let mut bindings = std::mem::take(&mut self.surface_colors);
+@@ -32,7 +42,7 @@ impl<D: DataSource> Runner<D> {
+         for inputs in updates {
+             if inputs.colors.is_empty() {
+                 bindings.0.remove(&inputs.view);
+-                self.surfaces.push(inputs);
++                self.push_surface_update(inputs);
+                 continue;
+             }
+             let view = inputs.view;
+@@ -113,7 +123,7 @@ impl<D: DataSource> Runner<D> {
+             binding.delivered.clone_from(&values);
+             let mut update = binding.inputs.clone();
+             update.values = values;
+-            self.surfaces.push(update);
++            self.push_surface_update(update);
+         }
+         true
+     }
+diff --git a/runner/src/runner/theme_tests.rs b/runner/src/runner/theme_tests.rs
+index 60721d55..a073c2bb 100644
+--- a/runner/src/runner/theme_tests.rs
++++ b/runner/src/runner/theme_tests.rs
+@@ -748,3 +748,22 @@ fn changed_surface_inputs_are_owed_until_taken() {
+     r.act("change", vec![Value::Number(1.)]).unwrap();
+     assert!(!r.has_surface_updates(), "an unchanged argument owes nothing");
+ }
++
++#[test]
++fn rapid_surface_updates_coalesce_to_latest_per_view() {
++    let mut r = boot(plan(
++        "surface-coalesce",
++        "component App\n  state n = 0\n  action change(v: number)\n    n = v\n  view\n    canvas surface=board(n)\n",
++    ));
++    assert_eq!(r.take_surface_updates().len(), 1);
++    for i in 1..=50 {
++        r.act("change", vec![Value::Number(i as f64)]).unwrap();
++    }
++    let updates = r.take_surface_updates();
++    assert_eq!(
++        updates.len(),
++        1,
++        "superseded surface updates for the same view must coalesce"
++    );
++    assert_eq!(updates[0].values, vec![Value::Number(50.)]);
++}

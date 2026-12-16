@@ -1132,17 +1132,20 @@ impl Surface for Terminal {
             misfit = grid != (self.frame.cols, self.frame.rows)
                 && self.gesture.zoom().is_none()
                 && self.layout.is_some_and(|l| (l.cols, l.rows) != grid);
-            if !f.visually_eq(&self.frame) {
+            if !self.fresh && !f.visually_eq(&self.frame) {
                 self.fresh = true;
             }
             // Typing in a program that hides its cursor: the small change the viewport follows across.
+            // Only needed when a panned/zoomed viewport camera (`self.cam`) is active.
             if f.session != self.frame.session || (f.cols, f.rows) != (self.frame.cols, self.frame.rows) {
                 self.typed = None;
                 self.cam_pinned = None;
                 self.whole = false;
-            } else if let Some(ch) = vp::changes(&self.frame, &f) {
-                if ch.small.is_some() {
-                    self.typed = ch.small;
+            } else if self.cam.is_some() {
+                if let Some(ch) = vp::changes(&self.frame, &f) {
+                    if ch.small.is_some() {
+                        self.typed = ch.small;
+                    }
                 }
             }
             let fitted_changed = f.mode(regina_frame::frame::modes::FITTED) != self.frame.mode(regina_frame::frame::modes::FITTED);
