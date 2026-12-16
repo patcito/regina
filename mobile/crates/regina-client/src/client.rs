@@ -165,6 +165,25 @@ impl Shared {
         }
     }
 
+    fn set_layout(&self, layout: Value) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.layout = layout;
+            inner.workspaces_rev = inner.workspaces_rev.wrapping_add(1).max(1);
+        }
+        self.emit(Event::Workspaces);
+    }
+
+    fn set_terminals(&self, terminals: Vec<TerminalInfo>) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.terminals = terminals;
+            inner.workspaces_rev = inner.workspaces_rev.wrapping_add(1).max(1);
+        }
+        self.emit(Event::Terminals);
+        self.emit(Event::Workspaces);
+    }
+
     fn connected(&self) -> bool {
         matches!(self.inner.lock().unwrap().state, ConnectionState::Connected { .. })
     }
@@ -1706,10 +1725,7 @@ impl<'a> Session<'a> {
             Pending::Layout => {
                 // A core without doc.get, or no layout written: no desktop spaces.
                 let layout = result.ok().map(|r| r["value"].clone()).unwrap_or(Value::Null);
-                let mut inner = self.shared.inner.lock().unwrap();
-                inner.layout = layout;
-                inner.workspaces_rev = inner.workspaces_rev.wrapping_add(1).max(1);
-                self.shared.emit(Event::Workspaces);
+                self.shared.set_layout(layout);
             }
             Pending::Attach { id, epoch, resumed, reply } => {
                 let mut slots = self.shared.slots.lock().unwrap();
@@ -1791,12 +1807,7 @@ impl<'a> Session<'a> {
     }
 
     fn publish_terminals(&self) {
-        let live = self.terminals.live();
-        let mut inner = self.shared.inner.lock().unwrap();
-        inner.terminals = live;
-        inner.workspaces_rev = inner.workspaces_rev.wrapping_add(1).max(1);
-        self.shared.emit(Event::Terminals);
-        self.shared.emit(Event::Workspaces);
+        self.shared.set_terminals(self.terminals.live());
     }
 
     fn events(&mut self, bytes: &[u8]) {
@@ -2059,5 +2070,49 @@ mod tests {
         let p = plan(&host, &o, Transport::Quic);
         let ssh = p.iter().find(|p| p.transport == Transport::Ssh).unwrap();
         assert_eq!(ssh.delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn set_layout_and_set_terminals_release_inner_lock_before_emit_and_bump_revisions() {
+        let shared = Shared {
+            host: Mutex::new(Host::default()),
+            options: Options::default(),
+            inner: Mutex::new(Inner {
+                state: ConnectionState::Idle,
+                terminals: Vec::new(),
+                layout: Value::Null,
+                history: VecDeque::new(),
+                workspaces_rev: 1,
+                history_rev: 1,
+            }),
+            listener: RwLock::new(None),
+            slots: Mutex::new(HashMap::new()),
+            next_slot: AtomicU64::new(1),
+            io_thread: OnceLock::new(),
+            serial: 1,
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_c = events.clone();
+        *shared.listener.write().unwrap() = Some(Box::new(move |ev| {
+            events_c.lock().unwrap().push(ev.clone());
+        }));
+
+        shared.set_layout(serde_json::json!({"spaces": []}));
+        {
+            let inner = shared.inner.lock().unwrap();
+            assert_eq!(inner.workspaces_rev, 2);
+            assert_eq!(inner.history_rev, 2);
+        }
+
+        shared.set_terminals(Vec::new());
+        {
+            let inner = shared.inner.lock().unwrap();
+            assert_eq!(inner.workspaces_rev, 3);
+            assert_eq!(inner.history_rev, 4);
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![Event::Workspaces, Event::Terminals, Event::Workspaces]
+        );
     }
 }
