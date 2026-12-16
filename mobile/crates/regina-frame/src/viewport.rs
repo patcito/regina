@@ -89,12 +89,25 @@ pub fn changes(old: &Frame, new: &Frame) -> Option<Change> {
     let mut last: Option<(u16, u16, u16)> = None;
     for r in 0..new.rows {
         let (a, b) = (old.row(r), new.row(r));
-        let key = |x: &crate::FrameCell| (x.text.trim().to_string(), x.fg, x.bg, x.attrs);
-        let differs = |c: usize| a.get(c).map(key) != b.get(c).map(key);
-        let first = (0..b.len()).find(|&c| differs(c));
+        let mut first: Option<usize> = None;
+        let mut end = 0usize;
+        for c in 0..b.len() {
+            let differs = match (a.get(c), b.get(c)) {
+                (Some(x), Some(y)) => {
+                    x.fg != y.fg || x.bg != y.bg || x.attrs != y.attrs || x.text.trim() != y.text.trim()
+                }
+                (None, None) => false,
+                _ => true,
+            };
+            if differs {
+                if first.is_none() {
+                    first = Some(c);
+                }
+                end = c;
+                count += 1;
+            }
+        }
         let Some(first) = first else { continue };
-        let end = (first..b.len()).rev().find(|&c| differs(c)).unwrap_or(first);
-        count += (first..=end).filter(|&c| differs(c)).count();
         rows = Some(rows.map_or((r, r), |(f, _)| (f, r)));
         last = Some((r, first as u16, end as u16));
     }
