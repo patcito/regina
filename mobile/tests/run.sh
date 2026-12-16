@@ -220,6 +220,8 @@ if group scripts; then
       git -C "$ROOT/mobile/regina/.vendor/exact" apply --check --reverse "$ROOT/mobile/patches/exact/0003-painted-frame-for-new-canvas-inputs.patch"
     expect "the Exact patch for Linux desktop clipboard and Ctrl+A is applied to the SDK checkout" 0 "" -- \
       git -C "$ROOT/mobile/regina/.vendor/exact" apply --check --reverse "$ROOT/mobile/patches/exact/0005-linux-desktop-text-editing-shortcuts.patch"
+    expect "the Exact patch for fast paint visibility lookup is applied to the SDK checkout" 0 "" -- \
+      git -C "$ROOT/mobile/regina/.vendor/exact" apply --check --reverse "$ROOT/mobile/patches/exact/0008-painted-fast-visibility-lookup.patch"
   fi
   expect "package-macos --dry-run names the Mac target and the build" 0 "EXACT_MAC_TARGET=aarch64-apple-darwin" -- "$S/package-macos" --dry-run
   expect "package-macos --dry-run names the Apple silicon tarball" 0 "-> .*/regina-exact-macos-[0-9a-f]{8}\.tar\.gz" -- "$S/package-macos" --dry-run
@@ -385,7 +387,7 @@ if group client; then
     wrap env ZIG="$zig" bash -c 'cd .. && cargo build --locked --manifest-path server/Cargo.toml -p regina 2>&1'
   expect "regina-wire: frames, datagrams, auth, pins, hello, pairing codes" 0 "test result: ok. 17 passed" -- \
     wrap bash -c 'cd ../shared && cargo test --locked -p regina-wire 2>&1'
-  expect "regina-client: unit tests" 0 "test result: ok. 39 passed" -- \
+  expect "regina-client: unit tests" 0 "test result: ok. 40 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --lib
   expect "regina-client vs regina-core: pair, QUIC, TCP fallback, restart, refusals, port, backpressure, address lists, typed exec" 0 "test result: ok. 15 passed" -- \
     wrap cargo test --manifest-path crates/regina-client/Cargo.toml --test core
@@ -535,7 +537,7 @@ AWK
     expect "every dialog showModal opens is one Android's painted host presents, and a field's dialog is author-painted" 0 "^ok$" -- \
       bash -c "cd '$ROOT/mobile/regina' && awk -f '$T/dialog_presentation.awk' app.contract"
     if [ -d "$ROOT/mobile/regina/.exact/shells" ]; then
-      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's, the file browser's)" 0 "test result: ok. 81 passed" -- \
+      expect "regina-data: the data crate's own tests (the screens', the terminal canvas's, the file browser's)" 0 "test result: ok. 82 passed" -- \
         wrap bash -c "cd regina/data && cargo test --lib"
       # Typing comes first (docs/instant-typing.md): the data source driven as the view drives it, a sentence typed
       # while an agent streams full-screen repaints, a history loads, the grid changes and find is open; every key
