@@ -8,7 +8,7 @@
 # notes, and publish the 4 AUR packages.
 #
 # Usage:
-#   scripts/build-release-local.sh v0.1.25 [--upload] [--publish] [--package-only]
+#   scripts/build-release-local.sh v0.1.25 [--upload] [--publish] [--package-only] [--linux-only]
 #
 # Under safewrap: the cargo builds run fine (set ZIG to the Zig 0.16.0 binary),
 # but makepkg cannot (safewrap hides /etc/makepkg.conf) and neither can docker,
@@ -32,11 +32,13 @@ shift
 UPLOAD=0
 PUBLISH=0
 PACKAGE_ONLY=0
+LINUX_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --upload) UPLOAD=1 ;;
     --publish) UPLOAD=1; PUBLISH=1 ;;
     --package-only) PACKAGE_ONLY=1 ;;
+    --linux-only) LINUX_ONLY=1 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -154,13 +156,19 @@ echo "==> Building static regina-core (${TAG}, x86_64-unknown-linux-musl, CC=${M
   done
 )
 
-echo "==> Cross-building the Windows core (${TAG}, x86_64-pc-windows-gnu)"
-"${ROOT}/scripts/windows/build.sh" --out "$OUT_DIR"
+if [ "$LINUX_ONLY" != 1 ]; then
+  echo "==> Cross-building the Windows core (${TAG}, x86_64-pc-windows-gnu)"
+  "${ROOT}/scripts/windows/build.sh" --out "$OUT_DIR"
+fi
 
 }
 
 if [ "$PACKAGE_ONLY" = 1 ]; then
-  for f in regina-core-linux-x86_64.tar.gz regina-core-windows-x86_64.zip regina-core-windows-x86_64-setup.exe regina-exact-linux-x86_64.tar.gz; do
+  required=(regina-core-linux-x86_64.tar.gz regina-exact-linux-x86_64.tar.gz)
+  if [ "$LINUX_ONLY" != 1 ]; then
+    required+=(regina-core-windows-x86_64.zip regina-core-windows-x86_64-setup.exe)
+  fi
+  for f in "${required[@]}"; do
     test -s "${OUT_DIR}/${f}" || { echo "error: --package-only needs ${OUT_DIR}/${f} (build it first)" >&2; exit 1; }
   done
   echo "==> --package-only: reusing tarballs in ${OUT_DIR}"
@@ -227,8 +235,6 @@ if [ "$UPLOAD" = 1 ]; then
   echo "==> Uploading assets to GitHub Release ${TAG}"
   assets=(
     "${OUT_DIR}/regina-core-linux-x86_64.tar.gz"
-    "${OUT_DIR}/regina-core-windows-x86_64.zip"
-    "${OUT_DIR}/regina-core-windows-x86_64-setup.exe"
     "${OUT_DIR}/install.sh"
     "${OUT_DIR}/install.ps1"
     "${OUT_DIR}/regina-core.json"
@@ -237,6 +243,12 @@ if [ "$UPLOAD" = 1 ]; then
     "${OUT_DIR}/regina-core-${VERSION}-1-x86_64.pkg.tar.zst"
     "${OUT_DIR}/regina-app-${VERSION}-1-x86_64.pkg.tar.zst"
   )
+  if [ "$LINUX_ONLY" != 1 ]; then
+    assets+=(
+      "${OUT_DIR}/regina-core-windows-x86_64.zip"
+      "${OUT_DIR}/regina-core-windows-x86_64-setup.exe"
+    )
+  fi
   (
     cd "$ROOT"
     export GH_REPO="${GH_REPO:-patcito/regina}"

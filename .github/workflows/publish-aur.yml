@@ -17,6 +17,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: regina-aur-${{ inputs.tag }}
+  cancel-in-progress: false
+
 jobs:
   publish-aur:
     name: Publish AUR (source + -bin)
