@@ -779,11 +779,13 @@ pub struct AppCore {
     git_book: BTreeMap<String, worktrees::GitSlot>,
     git_calls: BTreeMap<(HostId, u64), worktrees::GitCall>,
     git_visible: Vec<(HostId, String)>,
+    git_polled_at: f64,
     /// Each sidebar place's project icon, the `project.icon` calls in flight, and the workspaces
     /// the sidebar shows ([`icons`]).
     icon_book: BTreeMap<icons::IconPlace, icons::IconSlot>,
     icon_calls: BTreeMap<(HostId, u64), icons::IconPlace>,
     icon_visible: Vec<(HostId, String)>,
+    icons_polled_at: f64,
     /// Settings > Themes > Agents: what each host's core was asked for its agents' light or dark ([`agent_theme`]).
     agent_theme: agent_theme::AgentTheme,
     /// The Telegram bridge of each host's core ([`telegram`], docs/telegram-bridge.md).
@@ -866,9 +868,11 @@ impl AppCore {
             git_book: BTreeMap::new(),
             git_calls: BTreeMap::new(),
             git_visible: Vec::new(),
+            git_polled_at: f64::NEG_INFINITY,
             icon_book: BTreeMap::new(),
             icon_calls: BTreeMap::new(),
             icon_visible: Vec::new(),
+            icons_polled_at: f64::NEG_INFINITY,
             agent_theme: agent_theme::AgentTheme::default(),
             telegram: telegram::Telegram::default(),
             file_links: file_links::FileLinks::default(),

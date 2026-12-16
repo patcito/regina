@@ -263,6 +263,10 @@ pub trait ClientPort {
     }
     /// The client's event history, newest last, as log lines.
     fn history(&self, conn: Connection) -> Vec<String>;
+    /// Monotonic revision of `history(conn)` when tracked; `None` means unknown.
+    fn history_rev(&self, _conn: Connection) -> Option<u64> {
+        None
+    }
     /// The address and transport that last completed a handshake, when the
     /// client reports one (Settings › Developer, and the next dial's order).
     fn last_good(&self, _conn: Connection) -> Option<(String, Transport)> {
@@ -352,6 +356,8 @@ struct Link {
     notices: BTreeMap<String, u64>,
     /// Last `ClientPort::workspaces_rev` polled for status/notice/topology diffs.
     last_workspaces_rev: Option<u64>,
+    /// Last `ClientPort::history_rev` polled for connection log lines.
+    last_history_rev: Option<u64>,
     /// Terminals whose attach reply landed.
     attached: BTreeSet<String>,
     /// Our numbered requests in flight.
@@ -598,6 +604,7 @@ impl<C: ClientPort> Backend for RealBackend<C> {
             statuses: BTreeMap::new(),
             notices: BTreeMap::new(),
             last_workspaces_rev: None,
+            last_history_rev: None,
             attached: BTreeSet::new(),
             pending: BTreeMap::new(),
             last_logged: None,
@@ -1181,17 +1188,21 @@ impl<C: ClientPort> Backend for RealBackend<C> {
                 link.state = state.clone();
                 self.events.push(BackendEvent::State { host: host.clone(), state });
             }
-            let history = self.client.history(conn);
-            let start = link
-                .last_logged
-                .as_ref()
-                .and_then(|l| history.iter().rposition(|h| h == l))
-                .map_or(0, |at| at + 1);
-            for line in &history[start..] {
-                self.events.push(BackendEvent::Log { host: host.clone(), line: line.clone() });
-            }
-            if let Some(newest) = history.last() {
-                link.last_logged = Some(newest.clone());
+            let hist_rev = self.client.history_rev(conn);
+            if hist_rev.is_none() || link.last_history_rev != hist_rev {
+                link.last_history_rev = hist_rev;
+                let history = self.client.history(conn);
+                let start = link
+                    .last_logged
+                    .as_ref()
+                    .and_then(|l| history.iter().rposition(|h| h == l))
+                    .map_or(0, |at| at + 1);
+                for line in &history[start..] {
+                    self.events.push(BackendEvent::Log { host: host.clone(), line: line.clone() });
+                }
+                if let Some(newest) = history.last() {
+                    link.last_logged = Some(newest.clone());
+                }
             }
             if !link.state.is_connected() {
                 link.last_workspaces_rev = None;
@@ -2113,6 +2124,8 @@ mod tests {
             inner: FakeClient,
             rev: Rc<Cell<u64>>,
             reads: Rc<Cell<usize>>,
+            history_rev: Rc<Cell<u64>>,
+            history_reads: Rc<Cell<usize>>,
         }
         impl ClientPort for RevPort {
             fn dial(&mut self, host: &ClientHost) -> Connection {
@@ -2134,7 +2147,11 @@ mod tests {
                 self.reads.set(self.reads.get() + 1);
                 self.inner.workspaces(conn)
             }
+            fn history_rev(&self, _conn: Connection) -> Option<u64> {
+                Some(self.history_rev.get())
+            }
             fn history(&self, conn: Connection) -> Vec<String> {
+                self.history_reads.set(self.history_reads.get() + 1);
                 self.inner.history(conn)
             }
             fn traffic(&self, conn: Connection) -> (u64, u64) {
@@ -2155,7 +2172,15 @@ mod tests {
         shared.borrow_mut().state = Some(connected(&["regina_echo"]));
         let rev = Rc::new(Cell::new(1));
         let reads = Rc::new(Cell::new(0));
-        let port = RevPort { inner: FakeClient(shared.clone()), rev: rev.clone(), reads: reads.clone() };
+        let history_rev = Rc::new(Cell::new(1));
+        let history_reads = Rc::new(Cell::new(0));
+        let port = RevPort {
+            inner: FakeClient(shared.clone()),
+            rev: rev.clone(),
+            reads: reads.clone(),
+            history_rev: history_rev.clone(),
+            history_reads: history_reads.clone(),
+        };
         let mut app = crate::core::AppCore::new(Box::new(RealBackend::new(port)));
         let _host = app
             .pair(
@@ -2175,15 +2200,20 @@ mod tests {
             .unwrap();
         app.tick(1.0);
         let after_first = reads.get();
+        let history_after_first = history_reads.get();
         assert!(after_first > 0, "first tick must populate last_rows");
+        assert!(history_after_first > 0, "first tick must read initial history");
 
         app.tick(2.0);
         app.tick(3.0);
         app.tick(4.0);
         assert_eq!(reads.get(), after_first, "unchanged workspaces_rev must skip workspaces() in tick");
+        assert_eq!(history_reads.get(), history_after_first, "unchanged history_rev must skip history() in tick");
 
         rev.set(2);
+        history_rev.set(2);
         app.tick(5.0);
         assert!(reads.get() > after_first, "new workspaces_rev must refresh last_rows");
+        assert!(history_reads.get() > history_after_first, "new history_rev must refresh history");
     }
 }

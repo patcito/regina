@@ -1,0 +1,119 @@
+Sleep Linux event loop (ControlFlow::Wait) when window is unfocused or occluded.
+
+After first presentation (and outside headless/agent runs), when the Linux
+desktop window is unfocused (`WindowEvent::Focused(false)`) or occluded
+(`WindowEvent::Occluded(true)`), skip `about_to_wait` turns, timers, view
+re-evaluation, and redraw requests and sleep with `ControlFlow::Wait`.
+Request a single catch-up redraw when the window regains focus
+(`Focused(true)`) or becomes visible (`Occluded(false)`).
+
+diff --git a/host/linux/src/window.rs b/host/linux/src/window.rs
+index a78e838a..9e4deb1d 100644
+--- a/host/linux/src/window.rs
++++ b/host/linux/src/window.rs
+@@ -233,10 +233,26 @@ struct SurfaceView {
+     drops: Option<drop::Drops>,
+     input: input::Input,
+     focused: bool,
++    /// Whether the window has received at least one `WindowEvent::Focused`.
++    focus_seen: bool,
+     /// The compositor said nothing of the window can be seen.
+     occluded: bool,
+ }
+ 
++/// Whether the desktop window is inactive (unfocused or occluded after its
++/// first present, outside headless/agent runs) and should sleep with
++/// `ControlFlow::Wait` instead of running timers, view turns, or redraws.
++pub(crate) fn window_inactive(
++    presented: bool,
++    agent: bool,
++    occluded: bool,
++    focused: bool,
++    focus_seen: bool,
++    has_focus: bool,
++) -> bool {
++    presented && !agent && (occluded || (!focused && (focus_seen || !has_focus)))
++}
++
+ impl<D: DataSource + Default> App<'_, D> {
+     fn run(&mut self, events: EventLoop<Event>) -> Result<(), String> {
+         let proxy = events.create_proxy();
+@@ -346,6 +362,7 @@ impl<D: DataSource + Default> App<'_, D> {
+             drops,
+             input,
+             focused: false,
++            focus_seen: false,
+             occluded: false,
+         })
+     }
+@@ -667,6 +684,24 @@ impl<D: DataSource + Default> ApplicationHandler<Event> for App<'_, D> {
+         let Some(session) = self.session.as_mut() else {
+             return;
+         };
++        if self.closed.get() {
++            self.lifecycle.mark_closing();
++            self.end(events);
++            return;
++        }
++        if self.view.as_ref().is_some_and(|view| {
++            window_inactive(
++                session.presented,
++                self.config.agent,
++                view.occluded,
++                view.focused,
++                view.focus_seen,
++                view.window.has_focus(),
++            )
++        }) {
++            events.set_control_flow(ControlFlow::Wait);
++            return;
++        }
+         let at = Instant::now();
+         let now = at.duration_since(self.started).as_secs_f64() * 1000.0;
+ 
+@@ -1177,12 +1212,21 @@ impl<D: DataSource + Default> ApplicationHandler<Event> for App<'_, D> {
+                     }
+                 }
+                 if let WindowEvent::Occluded(occluded) = &event {
++                    let was_occluded = view.occluded;
+                     view.occluded = *occluded;
++                    if was_occluded && !*occluded {
++                        view.window.request_redraw();
++                    }
+                 }
+                 if let WindowEvent::Focused(focused) = &event {
++                    let was_focused = view.focused;
+                     view.focused = *focused;
++                    view.focus_seen = true;
+                     session.presenter.update_foreground(*focused);
+                     session.presenter.surface_lifecycle(false, !*focused);
++                    if *focused && !was_focused {
++                        view.window.request_redraw();
++                    }
+                 }
+                 warn(session.presenter.advance(now));
+                 let host_now = session.presenter.host().now();
+@@ -1477,4 +1521,23 @@ mod tests {
+         watchdog.disarm();
+         assert!(watchdog.handle.is_none());
+     }
++
++    #[test]
++    fn window_inactive_sleeps_when_unfocused_or_occluded_and_wakes_on_focus() {
++        use super::window_inactive;
++        // Before first present: never sleep.
++        assert!(!window_inactive(false, false, true, false, true, false));
++        // Headless/agent mode: never sleep.
++        assert!(!window_inactive(true, true, true, false, true, false));
++        // Focused & visible: active.
++        assert!(!window_inactive(true, false, false, true, true, true));
++        // Initial focused launch before first Focused event (has_focus=true): active.
++        assert!(!window_inactive(true, false, false, false, false, true));
++        // Window unfocused (Focused(false)): sleeps.
++        assert!(window_inactive(true, false, false, false, true, false));
++        // Window occluded (Occluded(true)) even if focused: sleeps.
++        assert!(window_inactive(true, false, true, true, true, true));
++        // Window regains focus and un-occludes: wakes.
++        assert!(!window_inactive(true, false, false, true, true, true));
++    }
+ }

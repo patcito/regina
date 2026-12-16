@@ -138,12 +138,13 @@ pub enum PortEvent {
 }
 
 /// What kind of event is waiting, for a UI that refreshes them apart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Wake {
     /// A connection's state, its lists, a reply.
     Topology,
-    /// An attachment's stream.
-    Terminal,
+    /// An attachment's stream (connection and terminal id so a UI can ignore
+    /// background warm-attached terminals when deciding whether to wake).
+    Terminal { conn: ConnId, terminal: String },
 }
 
 type Waker = Arc<dyn Fn(Wake) + Send + Sync>;
@@ -568,7 +569,7 @@ fn pump(shared: Arc<Shared>, conn: ConnId, terminal: String, a: Arc<Attached>, s
                 }
                 *shared.queued.lock().unwrap() += bytes;
             }
-            shared.wake(Wake::Terminal);
+            shared.wake(Wake::Terminal { conn, terminal: terminal.clone() });
             if closed {
                 break;
             }
@@ -616,5 +617,21 @@ mod tests {
         let net = Network::default();
         assert_eq!(net.workspaces_rev(999), 0);
         assert_eq!(net.history_rev(999), 0);
+    }
+
+    #[test]
+    fn wake_terminal_identifies_connection_and_terminal() {
+        let s = shared();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        *s.waker.lock().unwrap() = Some(Arc::new(move |w| seen_clone.lock().unwrap().push(w)));
+        s.wake(Wake::Terminal { conn: 7, terminal: "bg-1".into() });
+        s.wake(Wake::Topology);
+        let got = seen.lock().unwrap();
+        assert_eq!(
+            *got,
+            vec![Wake::Terminal { conn: 7, terminal: "bg-1".into() }, Wake::Topology],
+            "waker must receive the terminal identity so invisible terminals can skip screen wakeups"
+        );
     }
 }

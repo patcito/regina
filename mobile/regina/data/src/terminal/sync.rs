@@ -180,7 +180,9 @@ fn should_announce(visible: &Visible, key: &str) -> bool {
     visible.primary.as_deref() == Some(key) || visible.panes.contains(key)
 }
 
-fn is_visible(key: &str) -> bool {
+/// Whether `key` is currently visible on screen (primary terminal or an open
+/// split/floating pane), or before any screen has registered visible keys.
+pub fn is_visible(key: &str) -> bool {
     let v = visible_state();
     should_announce(&v, key)
 }
