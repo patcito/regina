@@ -3394,7 +3394,7 @@ component Regina
   // Files dragged in from the desktop: their paths are typed into the terminal (copied there first when it is on another machine).
   action termDropped(e: DragEvent)
     if termKey != "" and e.files.length > 0
-      send termSent = terminalDrop(termKey, e.files.join("\n"))
+      send termSent = terminalDrop(termKey, e.files.map(f => f.path).join("\n"))
   // A photo or a file chosen on a phone (Exact's photo and document pickers, no permission prompt): each is copied
   // beside the terminal on its machine and its path typed in, as a file dropped on the desktop is.
   action sendPhoto
@@ -4241,7 +4241,7 @@ component Regina
         if e.name == "terminal"
           // Its header and key bar pad by the safe area themselves, so the host does not clear those
           // edges as well (that doubled them on Android); overview and switcher below are the same.
-          column navigationKey=`${e.id}` navigationBar="none" -exact-safe-area="top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg drop=termDropped testId="route-terminal"
+          column navigationKey=`${e.id}` navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg drop=termDropped testId="route-terminal"
             // The desktop has no header: its tab strip is the top of the terminal (Pat's reference), and says where
             // the terminal is in its tabs' titles and the hover card (space, machine and host).
             if desktop
@@ -4500,7 +4500,7 @@ component Regina
                     text t.program font-size=11.5 color=ui.muted line-clamp=1
                 text (term.workspace == "" ? term.hostName : (term.machine == "" ? `${term.workspace} · ${term.hostName}` : `${term.workspace} · ${term.machine} · ${term.hostName}`)) font-size=11.5 color=ui.faint line-clamp=1 testId="terminal-workspace"
         if e.name == "overview"
-          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area="top" position="absolute" inset=0 display="flex" flex-direction="column" background-color=ui.bg testId="route-overview"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area-ignore="container top" position="absolute" inset=0 display="flex" flex-direction="column" background-color=ui.bg testId="route-overview"
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
               button id="back" press=back aria-label="Close Overview" appearance="none" width=36 height=36 border-radius=18 background-color=ui.fill display="flex" align-items="center" justify-content="center" testId="overview-close"
                 image "symbol:close" color=ui.fg
@@ -4525,7 +4525,7 @@ component Regina
                             else if t.settled
                               text "Settled" font="-exact-caption2" color=ui.muted flex-shrink=0 testId=`ov-settled-${t.key}`
         if e.name == "switcher"
-          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area="top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg testId="route-switcher"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg testId="route-switcher"
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
               button id="back" press=back aria-label="Close" appearance="none" width=36 height=36 border-radius=18 background-color=ui.fill display="flex" align-items="center" justify-content="center" testId="switcher-close"
                 image "symbol:close" color=ui.fg
@@ -4567,7 +4567,7 @@ component Regina
           // The file browser (docs/file-manager.md): the folders and files of the machine the terminal runs on, as its
           // core's user sees them. Back closes the viewer, else goes up a folder; Close leaves. A long press on an entry
           // offers Copy Path, Open and Share. Nothing here is typed: every path is one the core gave.
-          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area="top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg testId="route-files"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg testId="route-files"
             header display="flex" align-items="center" gap=8 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))"
               button id="back" press=filesBack aria-label=(filesView != "" ? "Back to the Folder" : (filesDir != "/" ? "Up One Folder" : "Close Files")) appearance="none" width=44 height=44 border-radius=22 background-color=ui.fill display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="files-back"
                 image "symbol:back" color=ui.fg
@@ -4664,7 +4664,7 @@ component Regina
                   text (desktop ? "Download" : "Share")
         if e.name == "media"
           // Embedded full-screen media viewer: pinch-to-zoom images and inline video playback, with Download and Open With.
-          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area="top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color="#000000" testId="route-media"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color="#000000" testId="route-media"
             row gap=10 align-items="center" padding="8px 12px" background-color="#0b0b0f" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="#27272a" flex-shrink=0 testId="media-header"
               column flex=1 min-width=0 gap=1
                 text (mediaPath != "" ? pathBase(mediaPath) : "Media") role="heading" aria-level=1 font="-exact-headline" color="#f4f4f5" line-clamp=1 testId="media-title"

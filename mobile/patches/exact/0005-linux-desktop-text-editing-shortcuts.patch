@@ -13,25 +13,25 @@ clipboard is attached (and only without Shift, so Ctrl+Shift+A is not treated
 as select-all).
 
 diff --git a/host/linux/src/window.rs b/host/linux/src/window.rs
-index 99b1d6ee..b96089d7 100644
+index 005bf775..a78e838a 100644
 --- a/host/linux/src/window.rs
 +++ b/host/linux/src/window.rs
-@@ -11,6 +11,7 @@
- mod accessibility;
+@@ -12,6 +12,7 @@ mod accessibility;
  mod activate;
+ mod bounds;
  mod caret;
 +mod clipboard;
  mod drop;
+ mod fullscreen;
  mod input;
- mod instance;
-@@ -362,6 +363,7 @@ impl<D: DataSource + Default> App<'_, D> {
+@@ -408,6 +409,7 @@ impl<D: DataSource + Default> App<'_, D> {
          presenter.presents_pictures(true);
          presenter.set_live_clock(Some(wall_since(self.started)));
          presenter.set_system_scheme(dark.unwrap_or_else(|| defaults.unwrap_or_default().dark));
 +        presenter.set_clipboard(Box::new(clipboard::System::new()));
-         presenter.refuse_window_fullscreen();
-         warn(spec::apply_initial_desktop_page(&mut presenter));
- 
+         let fullscreen_proxy = self.proxy.clone();
+         presenter.set_window_fullscreen(move |enter| {
+             fullscreen_proxy
 diff --git a/host/linux/src/window/clipboard.rs b/host/linux/src/window/clipboard.rs
 new file mode 100644
 index 00000000..74c52c80
@@ -289,55 +289,21 @@ index 00000000..74c52c80
 +    }
 +}
 diff --git a/host/painted/src/presenter/clipboard.rs b/host/painted/src/presenter/clipboard.rs
-index 8b307d8c..fc9caa05 100644
+index 17953b2b..df5e36eb 100644
 --- a/host/painted/src/presenter/clipboard.rs
 +++ b/host/painted/src/presenter/clipboard.rs
-@@ -36,17 +36,18 @@ impl<D: DataSource> Presenter<D> {
-     /// The editing chord a key is with the modifiers held: `a`, `c`, `x` or `v`.
-     fn clipboard_chord(&self, name: &str) -> Option<&'static str> {
-         let modifiers = self.modifiers();
--        if self.clipboard.is_none() || modifiers.alt || modifiers.meta {
-+        if modifiers.alt || modifiers.meta {
+@@ -39,7 +39,7 @@ impl<D: DataSource> Presenter<D> {
+         if modifiers.alt || modifiers.meta {
              return None;
          }
-         let key = name.to_ascii_lowercase();
--        Some(match (key.as_str(), modifiers.ctrl, modifiers.shift) {
-+        let action = match (key.as_str(), modifiers.ctrl, modifiers.shift) {
-+            ("a", true, false) => return Some("a"),
-             ("insert", true, false) | ("c", true, _) => "c",
-             ("insert", false, true) | ("v", true, _) => "v",
-             ("delete", false, true) | ("x", true, _) => "x",
--            ("a", true, _) => "a",
-             _ => return None,
--        })
-+        };
-+        self.clipboard.is_some().then_some(action)
-     }
- 
-     pub(super) fn clipboard_key(&mut self, id: ViewId, name: &str, now: f64) -> bool {
-@@ -125,9 +126,6 @@ impl<D: DataSource> Presenter<D> {
-     }
- 
-     pub(super) fn clipboard_action(&mut self, id: ViewId, key: &str, now: f64) -> bool {
--        if self.clipboard.is_none() {
--            return false;
--        }
-         if key == "a" {
-             let value = self.field_text(id);
-             let selection = FieldSelection {
-@@ -140,6 +138,9 @@ impl<D: DataSource> Presenter<D> {
-             self.dirty = true;
-             return true;
+-        if modifiers.ctrl && name.eq_ignore_ascii_case("a") {
++        if modifiers.ctrl && !modifiers.shift && name.eq_ignore_ascii_case("a") {
+             return Some("a");
          }
-+        if self.clipboard.is_none() {
-+            return false;
-+        }
-         let Some(node) = self.host.kernel().node(id) else {
-             return true;
-         };
-@@ -566,4 +567,53 @@ pub(super) mod tests {
+         if self.clipboard.is_none() {
+@@ -711,4 +711,53 @@ pub(super) mod tests {
+             "preventDefault on key must suppress non-field clipboard chords"
          );
-         exact_data::documents::forget(other_owner);
      }
 +
 +    #[test]
