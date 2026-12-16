@@ -27,7 +27,10 @@ const KEPT: usize = 512;
 impl AppCore {
     /// The sidebar's workspaces whose icons are read (`host`, `workspace`): spaces and folder groups.
     pub fn set_icon_visible(&mut self, workspaces: Vec<(HostId, String)>) {
-        self.icon_visible = workspaces;
+        if self.icon_visible != workspaces {
+            self.icon_visible = workspaces;
+            self.icons_polled_at = f64::NEG_INFINITY;
+        }
     }
 
     /// A terminal's machine (a `machine/t7` address's machine) and folder.
@@ -87,9 +90,10 @@ impl AppCore {
 
     /// Asks the places that are due, a few per host at a time.
     pub(super) fn poll_icons(&mut self, now: f64) {
-        if self.icon_visible.is_empty() {
+        if self.icon_visible.is_empty() || now - self.icons_polled_at < 1_000.0 {
             return;
         }
+        self.icons_polled_at = now;
         let wanted = self.wanted_places();
         let mut busy: BTreeMap<HostId, usize> = BTreeMap::new();
         for (k, s) in &self.icon_book {
@@ -129,6 +133,7 @@ impl AppCore {
     /// Whether an rpc answer is one of these calls; it is handled if so.
     pub(super) fn icon_answer(&mut self, host: &str, token: u64, result: &Result<String, String>) -> bool {
         let Some(place) = self.icon_calls.remove(&(host.to_string(), token)) else { return false };
+        self.icons_polled_at = f64::NEG_INFINITY;
         let Some(slot) = self.icon_book.get_mut(&place) else { return true };
         slot.busy = false;
         match result.as_deref().map_err(|e| e.to_string()).and_then(project_icons::from_answer) {

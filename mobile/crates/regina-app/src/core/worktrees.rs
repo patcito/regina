@@ -134,7 +134,10 @@ impl AppCore {
 
     /// The spaces the desktop sidebar shows now (`host`, `space`): only these are read, now and then.
     pub fn set_git_visible(&mut self, spaces: Vec<(HostId, String)>) {
-        self.git_visible = spaces;
+        if self.git_visible != spaces {
+            self.git_visible = spaces;
+            self.git_polled_at = f64::NEG_INFINITY;
+        }
     }
 
     /// What the sidebar last read for a space (`None`: not a repo, or not read yet).
@@ -156,15 +159,17 @@ impl AppCore {
         if let Some(space) = space {
             if let Some(slot) = self.git_book.get_mut(&format!("{}{}{space}", key.host, crate::model::KEY_SEP)) {
                 slot.checked = 0.0;
+                self.git_polled_at = f64::NEG_INFINITY;
             }
         }
     }
 
     /// Reads the visible spaces that are due, a few per host at a time.
     pub(super) fn poll_git(&mut self, now: f64) {
-        if self.git_visible.is_empty() {
+        if self.git_visible.is_empty() || now - self.git_polled_at < 1_000.0 {
             return;
         }
+        self.git_polled_at = now;
         let mut busy: BTreeMap<HostId, usize> = BTreeMap::new();
         for (k, s) in &self.git_book {
             if s.busy {
@@ -206,6 +211,7 @@ impl AppCore {
     /// Whether an rpc answer is one of these calls; it is handled if so.
     pub(super) fn git_answer(&mut self, host: &str, token: u64, result: Result<String, String>) -> bool {
         let Some(call) = self.git_calls.remove(&(host.to_string(), token)) else { return false };
+        self.git_polled_at = f64::NEG_INFINITY;
         let out = result.and_then(|t| ExecOutput::parse(&t));
         match call {
             GitCall::Look { slot } => self.looked(host, &slot, out),

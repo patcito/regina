@@ -60,16 +60,32 @@ impl Wire {
     /// A network that wakes the view on `native` when something arrives.
     pub fn new(native: Native) -> Wire {
         let net = Network::default();
+        let hosts: Arc<Mutex<HashMap<ConnId, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let hosts_for_wake = hosts.clone();
         let announce = native;
-        net.set_waker(move |kind| {
-            announce.changed(match kind {
-                regina_client::port::Wake::Topology => TOPIC_NET,
-                regina_client::port::Wake::Terminal => TOPIC_SCREEN,
-            })
+        net.set_waker(move |kind| match kind {
+            regina_client::port::Wake::Topology => announce.changed(TOPIC_NET),
+            regina_client::port::Wake::Terminal { conn, terminal } => {
+                let host = hosts_for_wake
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&conn)
+                    .cloned();
+                let visible = match host {
+                    Some(host) => {
+                        let key = TerminalKey::new(host, terminal).encode();
+                        crate::terminal::sync::is_visible(&key)
+                    }
+                    None => true,
+                };
+                if visible {
+                    announce.changed(TOPIC_SCREEN);
+                }
+            }
         });
         Wire {
             net: Arc::new(Mutex::new(net)),
-            hosts: Arc::new(Mutex::new(HashMap::new())),
+            hosts,
             workspaces_cache: Arc::new(Mutex::new(HashMap::new())),
             history_cache: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -197,6 +213,10 @@ impl ClientPort for Wire {
         let mut cache = self.workspaces_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.insert(conn, (rev, fresh.clone()));
         fresh
+    }
+
+    fn history_rev(&self, conn: Connection) -> Option<u64> {
+        Some(self.with(|net| net.history_rev(conn)))
     }
 
     fn history(&self, conn: Connection) -> Vec<String> {
