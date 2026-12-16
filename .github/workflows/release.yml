@@ -1,19 +1,20 @@
 # Release workflow for patcito/regina.
 #
 # By default (`build_linux: true`), the `build-linux` job runs on standard
-# `ubuntu-latest` to build and upload all Linux/Arch/Windows-core release assets:
+# `ubuntu-latest` to build and upload all Linux/Arch release assets without
+# waiting on Windows or macOS:
 #   - static Linux musl `regina-core-linux-x86_64.tar.gz`
-#   - cross-built Windows core (`regina-core-windows-x86_64.zip` and `-setup.exe`)
 #   - Linux desktop app tarball (`regina-exact-linux-x86_64.tar.gz`)
 #   - Arch `.pkg.tar.zst` packages (`regina-core`, `regina-app`) via `archlinux:latest`
 #   - `install.sh`, `install.ps1`, and `regina-core.json`
 #
 # Then `publish-release` verifies every release asset for `<tag>`, computes and
 # uploads `SHA256SUMS.txt` + release notes (with asset and unpacked binary
-# SHA-256 checksums), publishes the release, optionally publishes all four AUR
-# packages (`regina-core`, `regina-app`, `regina-core-bin`, `regina-app-bin`),
-# and optionally dispatches `desktop-builds.yml` for Windows/macOS desktop apps
-# and the macOS core.
+# SHA-256 checksums), and publishes the release. In parallel immediately after
+# `publish-release`, `publish-aur` publishes all four AUR packages
+# (`regina-core`, `regina-app`, `regina-core-bin`, `regina-app-bin`) and
+# `dispatch-desktop-builds` dispatches `desktop-builds.yml` for Windows (core +
+# desktop app) and macOS (core + Regina.app) so AUR never waits on Windows or macOS.
 #
 # When `desktop-builds.yml` finishes, it attaches its assets, refreshes
 # `install.sh` / `install.ps1` / `regina-core.json`, and dispatches this
@@ -29,7 +30,7 @@ on:
         required: true
         type: string
       build_linux:
-        description: 'Build and upload Linux core, Windows core, Linux desktop app, and Arch packages on ubuntu-latest'
+        description: 'Build and upload Linux core, Linux desktop app, and Arch packages on ubuntu-latest'
         required: false
         default: true
         type: boolean
@@ -63,7 +64,7 @@ concurrency:
 
 jobs:
   build-linux:
-    name: build Linux, Windows core & Arch packages
+    name: build Linux & Arch packages
     if: inputs.build_linux
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -133,7 +134,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl,x86_64-pc-windows-gnu
+          targets: x86_64-unknown-linux-musl
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -196,10 +197,10 @@ jobs:
             ~/.bun/install/cache
           key: exact-linux-${{ hashFiles('mobile/EXACT_SDK_PIN', 'mobile/regina/Cargo.lock', 'mobile/regina/bun.lock') }}-${{ github.run_id }}
 
-      - name: Build core, Windows core, Arch packages and upload release assets
+      - name: Build Linux core, Arch packages and upload release assets
         run: |
           set -euo pipefail
-          ZIG="$(command -v zig)" scripts/build-release-local.sh "$TAG" --upload
+          ZIG="$(command -v zig)" scripts/build-release-local.sh "$TAG" --linux-only --upload
 
   publish-release:
     name: publish checksums & release notes
@@ -209,7 +210,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
-      actions: write
+    outputs:
+      defer_publish: ${{ steps.prep.outputs.defer_publish }}
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -266,8 +268,6 @@ jobs:
           if [ "$has_linux" = "true" ]; then
             expected=(
               "regina-core-linux-x86_64.tar.gz"
-              "regina-core-windows-x86_64.zip"
-              "regina-core-windows-x86_64-setup.exe"
               "install.sh"
               "install.ps1"
               "regina-core.json"
@@ -288,7 +288,8 @@ jobs:
             done
           fi
 
-          # Platform assets: checked when present (for desktop-only releases, at least one must exist).
+          # Platform assets: checked when present (Windows core/app and macOS core/app
+          # are built asynchronously by desktop-builds.yml so AUR never waits on them).
           optional=(
             "regina-core-windows-x86_64.zip"
             "regina-core-windows-x86_64-setup.exe"
@@ -301,9 +302,6 @@ jobs:
           )
           : > optional-present.txt
           for f in "${optional[@]}"; do
-            if [ "$has_linux" = "true" ] && { [ "$f" = "regina-core-windows-x86_64.zip" ] || [ "$f" = "regina-core-windows-x86_64-setup.exe" ]; }; then
-              continue
-            fi
             if grep -qx "$f" asset-names.txt; then
               gh release download "$TAG" --pattern "$f" --dir release-assets --clobber
               test -s "release-assets/$f" || { echo "Empty release asset: $f" >&2; exit 1; }
@@ -487,10 +485,23 @@ jobs:
           gh release upload "$TAG" release-assets/SHA256SUMS.txt --clobber
           gh release edit "$TAG" --title "Regina ${TAG}" --notes-file RELEASE_NOTES.md --draft=false
 
-      # Publishing with this job's token starts no other workflow (GitHub's rule
-      # for GITHUB_TOKEN events), so the desktop builds are started by name.
+  # Publishing with GITHUB_TOKEN starts no other workflow (GitHub's rule), so
+  # desktop-builds.yml is dispatched in a sibling job parallel to publish-aur.
+  dispatch-desktop-builds:
+    name: dispatch Windows & macOS builds
+    needs: [publish-release]
+    if: inputs.desktop && (inputs.build_macos || inputs.build_windows)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+    steps:
       - name: Start the Windows and/or macOS desktop builds
-        if: inputs.desktop && (inputs.build_macos || inputs.build_windows)
         run: |
           gh workflow run desktop-builds.yml \
             --ref "$TAG" \
@@ -501,8 +512,76 @@ jobs:
   publish-aur:
     name: publish AUR (source + -bin)
     needs: [publish-release]
-    if: inputs.publish_aur
+    if: inputs.publish_aur && needs.publish-release.outputs.defer_publish != 'true'
     uses: ./.github/workflows/publish-aur.yml
     with:
       tag: ${{ inputs.tag }}
     secrets: inherit
+
+  # For Linux/server-only releases where desktop-builds.yml is not building Windows,
+  # cross-build Windows core in parallel with publish-aur so AUR never waits on it.
+  build-windows-core:
+    name: build Windows core (cross-built)
+    needs: [publish-release]
+    if: inputs.build_linux && !(inputs.desktop && inputs.build_windows)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      ZIG_VERSION: 0.16.0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Checkout tag if it already exists
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git checkout --detach "refs/tags/${TAG}"
+          fi
+      - name: Initialize Ghostty submodule
+        run: git submodule update --init --depth 1 shared/vendor/ghostty
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-core-release
+          workspaces: server
+      - name: Cross-build Windows core and attach to release
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          scripts/windows/build.sh --out assets
+          for f in regina-core-linux-x86_64.tar.gz regina-core-macos-aarch64.tar.gz regina-core-macos-x86_64.tar.gz regina-app-windows-x86_64.zip regina-app-macos-aarch64.zip regina-app-macos-x86_64.zip; do
+            gh release download "$TAG" --pattern "$f" --dir assets --clobber 2>/dev/null || true
+          done
+          scripts/release-installers.sh "$TAG" assets
+          gh release upload "$TAG" \
+            assets/regina-core-windows-x86_64.zip \
+            assets/regina-core-windows-x86_64-setup.exe \
+            assets/install.sh \
+            assets/install.ps1 \
+            assets/regina-core.json \
+            --clobber
+          gh workflow run release.yml --ref main \
+            -f tag="$TAG" \
+            -f build_linux=false \
+            -f publish_aur=false \
+            -f build_macos=false \
+            -f build_windows=false \
+            -f desktop=false
