@@ -169,6 +169,9 @@ pub struct Regina {
     recent_pair: Option<RecentPair>,
     /// The file browser's last answers, given again while nothing they show changed (docs/file-manager.md).
     files_memo: files::Memo,
+    /// Last seen `(mtime, len)` of `regina-core`'s unified `machines.json` store on desktop.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    core_hosts_stamp: Option<(std::time::SystemTime, u64)>,
 }
 
 /// How long the same pairing asked for again is answered from [`RecentPair`].
@@ -288,7 +291,31 @@ impl Default for Regina {
         let screen = native.clone();
         terminal::sync::set_announce(move || screen.changed(wire::TOPIC_SCREEN));
         let real: Box<dyn regina_app::Backend> = Box::new(RealBackend::new(wire.clone()));
-        Regina { core: AppCore::new(real), native, wire, migrated: false, legacy_forget: false, pending: Vec::new(), local_seen: false, drop_job: None, upload_job: None, clip_job: None, dl_ready: Vec::new(), dl_out: None, dl_open: Vec::new(), dl_video: Vec::new(), dl_last: None, recent_pair: None, links_now: 0.0, pending_open: None, pending_context: None, files_memo: Default::default(), last_warm: None }
+        Regina {
+            core: AppCore::new(real),
+            native,
+            wire,
+            migrated: false,
+            legacy_forget: false,
+            pending: Vec::new(),
+            local_seen: false,
+            drop_job: None,
+            upload_job: None,
+            clip_job: None,
+            dl_ready: Vec::new(),
+            dl_out: None,
+            dl_open: Vec::new(),
+            dl_video: Vec::new(),
+            dl_last: None,
+            recent_pair: None,
+            links_now: 0.0,
+            pending_open: None,
+            pending_context: None,
+            files_memo: Default::default(),
+            last_warm: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            core_hosts_stamp: None,
+        }
     }
 }
 
@@ -1206,6 +1233,10 @@ impl Regina {
     /// is drawn into the canvas's sessions at once, whether or not the
     /// terminal screen is open, so no output waits or is lost.
     fn live(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if matches!(source, "hosts" | "home" | "controlInbox") {
+            self.poll_core_hosts();
+        }
         let answer = self.live_source(store, source, args);
         self.pump_terminals();
         self.warm_terminals();
@@ -1706,6 +1737,8 @@ impl Regina {
                     Ok(PairOutcome::Added(id) | PairOutcome::Updated(id)) => {
                         regina_client::logcat::info(&format!("pair: host {id} stored, connecting"));
                         core.connect(&id);
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        sync_host_upsert_desktop(core, &mut self.core_hosts_stamp, &id, replace);
                         ok(id)
                     }
                     Ok(PairOutcome::Unchanged(id)) => {
@@ -1733,22 +1766,40 @@ impl Regina {
                 self.recent_pair = Some(RecentPair { key, at: std::time::Instant::now(), answer: value.clone() });
                 value
             }
-            "renameHost" => match core.rename_host(&text(args, 0), &text(args, 1)) {
-                Ok(()) => ok(text(args, 0)),
-                Err(e) => refused(e),
-            },
+            "renameHost" => {
+                let id = text(args, 0);
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                let old_name = core.paired().iter().find(|h| h.id == id).map(|h| h.name.clone()).unwrap_or_default();
+                match core.rename_host(&id, &text(args, 1)) {
+                    Ok(()) => {
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        sync_host_rename_desktop(core, &mut self.core_hosts_stamp, &old_name, &id);
+                        ok(id)
+                    }
+                    Err(e) => refused(e),
+                }
+            }
             "moveHost" => match core.move_host(&text(args, 0), number(args, 1) as i64) {
                 Ok(()) => ok(text(args, 0)),
                 Err(e) => refused(e),
             },
-            "removeHost" => match core.remove_host(&text(args, 0)) {
-                Ok(()) => {
-                    // A host removed and paired again with the same code is a new pairing.
-                    self.recent_pair = None;
-                    ok("")
+            "removeHost" => {
+                let id = text(args, 0);
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                let removed = core.paired().iter().find(|h| h.id == id).cloned();
+                match core.remove_host(&id) {
+                    Ok(()) => {
+                        // A host removed and paired again with the same code is a new pairing.
+                        self.recent_pair = None;
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        if let Some(h) = &removed {
+                            sync_host_remove_desktop(core, &mut self.core_hosts_stamp, h);
+                        }
+                        ok("")
+                    }
+                    Err(e) => refused(e),
                 }
-                Err(e) => refused(e),
-            },
+            }
             "connectHost" => {
                 core.set_demo(flag(args, 1));
                 core.connect(&text(args, 0));
@@ -1801,7 +1852,14 @@ impl Regina {
                 let dir = regina_app::settings_file::app_dir();
                 let mut problems: Vec<String> = regina_app::keymap::Keymap::parse(&std::fs::read_to_string(dir.join("keys.json")).unwrap_or_default()).problems.into_iter().map(|p| format!("keys: {p}")).collect();
                 problems.extend(Some(regina_app::settings_file::load(&dir).problem).filter(|p| !p.is_empty()).map(|p| format!("settings: {p}")));
-                Value::list(ctl::poll(core, &hub, &view, problems).into_iter().map(|(seq, name, arg)| CtlCmd { seq: seq as f64, name, arg }.to_value()).collect())
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                let before_hosts = core.paired().to_vec();
+                let cmds = ctl::poll(core, &hub, &view, problems);
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if core.hosts_dirty {
+                    sync_hosts_diff_desktop(core, &mut self.core_hosts_stamp, &before_hosts);
+                }
+                Value::list(cmds.into_iter().map(|(seq, name, arg)| CtlCmd { seq: seq as f64, name, arg }.to_value()).collect())
             }
             "controlAck" => {
                 if let Some(hub) = ctl::hub() {
@@ -1945,6 +2003,120 @@ impl Regina {
 impl Regina {
     fn needs_hosts(source: &str) -> bool {
         !matches!(source, "logs" | "clearLogs" | LEGACY_SETTINGS_SOURCE)
+    }
+
+    /// On desktop startup, merges any existing app hosts (from legacy `hosts.json`
+    /// + secrets) into `regina-core`'s unified `machines.json` store without data
+    /// loss, then reconciles `machines.json` back into `AppCore` so both `rgn` and
+    /// the desktop app share the exact same host list.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn sync_core_hosts_on_load(&mut self, at: &regina_app::legacy::Locations) {
+        let path = regina_app::core_hosts::store_path(&at.state);
+        let existing = regina_app::core_hosts::read_store(&path).unwrap_or_default();
+        let (merged, changed) = regina_app::core_hosts::merge_app_hosts_into_core(existing, self.core.paired());
+        if changed {
+            let local_sock = local_socket_of(&self.core);
+            // Push any newly migrated remote hosts to a running regina-core, or
+            // write machines.json atomically (0600) if no core is listening.
+            let mut pushed_all = local_sock.is_some();
+            if let Some(sock) = local_sock.as_deref() {
+                for h in self.core.paired() {
+                    if regina_app::core_hosts::sync_upsert_to_core(&at.state, Some(sock), h, false).is_err() {
+                        pushed_all = false;
+                    }
+                }
+            }
+            if !pushed_all {
+                let _ = regina_app::core_hosts::write_store_atomic(&path, &merged);
+            }
+        }
+        let latest = regina_app::core_hosts::read_store(&path).unwrap_or(merged);
+        self.core.sync_from_core_machines(&latest);
+        self.core_hosts_stamp = regina_app::core_hosts::file_stamp(&path);
+    }
+
+    /// Cheap stat check on `machines.json`: when `rgn machine add/rm/rename`
+    /// updates the store on disk, reconcile into `AppCore` immediately.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn poll_core_hosts(&mut self) {
+        let Some(at) = old_locations() else { return };
+        let path = regina_app::core_hosts::store_path(&at.state);
+        let stamp = regina_app::core_hosts::file_stamp(&path);
+        if stamp == self.core_hosts_stamp {
+            return;
+        }
+        if let Ok(machines) = regina_app::core_hosts::read_store(&path) {
+            self.core.sync_from_core_machines(&machines);
+            self.core_hosts_stamp = stamp;
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn local_socket_of(core: &AppCore) -> Option<String> {
+    core.paired()
+        .iter()
+        .find(|h| !h.local_socket.trim().is_empty())
+        .map(|h| h.local_socket.clone())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn sync_host_upsert_desktop(
+    core: &AppCore,
+    stamp: &mut Option<(std::time::SystemTime, u64)>,
+    id: &str,
+    replace: bool,
+) {
+    let Some(at) = old_locations() else { return };
+    let Some(host) = core.paired().iter().find(|h| h.id == id) else { return };
+    let sock = local_socket_of(core);
+    let _ = regina_app::core_hosts::sync_upsert_to_core(&at.state, sock.as_deref(), host, replace);
+    *stamp = regina_app::core_hosts::file_stamp(&regina_app::core_hosts::store_path(&at.state));
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn sync_host_remove_desktop(
+    core: &AppCore,
+    stamp: &mut Option<(std::time::SystemTime, u64)>,
+    removed: &regina_app::HostConfig,
+) {
+    let Some(at) = old_locations() else { return };
+    let sock = local_socket_of(core);
+    let _ = regina_app::core_hosts::sync_remove_from_core(&at.state, sock.as_deref(), removed);
+    *stamp = regina_app::core_hosts::file_stamp(&regina_app::core_hosts::store_path(&at.state));
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn sync_host_rename_desktop(
+    core: &AppCore,
+    stamp: &mut Option<(std::time::SystemTime, u64)>,
+    old_name: &str,
+    id: &str,
+) {
+    let Some(at) = old_locations() else { return };
+    let Some(host) = core.paired().iter().find(|h| h.id == id) else { return };
+    let sock = local_socket_of(core);
+    let _ = regina_app::core_hosts::sync_rename_to_core(&at.state, sock.as_deref(), old_name, host);
+    *stamp = regina_app::core_hosts::file_stamp(&regina_app::core_hosts::store_path(&at.state));
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn sync_hosts_diff_desktop(
+    core: &AppCore,
+    stamp: &mut Option<(std::time::SystemTime, u64)>,
+    before: &[regina_app::HostConfig],
+) {
+    let after = core.paired();
+    for h in after {
+        let prev = before.iter().find(|b| b.id == h.id);
+        if prev != Some(h) {
+            sync_host_upsert_desktop(core, stamp, &h.id, true);
+        }
+    }
+    for b in before {
+        if !after.iter().any(|h| h.id == b.id) {
+            sync_host_remove_desktop(core, stamp, b);
+        }
     }
 }
 
@@ -3415,6 +3587,7 @@ impl DataSource for Regina {
                 if let Some((socket, id)) = regina_app::legacy::local_core(&old) {
                     self.core.ensure_local_core(&socket, id.as_deref());
                 }
+                self.sync_core_hosts_on_load(&at);
             }
         }
         self.live(store, source, args)

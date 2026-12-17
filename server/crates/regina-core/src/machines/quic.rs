@@ -1,12 +1,14 @@
-//! Dialing a machine's QUIC address first (COMPAT M1): pinned certificate,
-//! ALPN regina/1, the auth preamble, then the usual hello.
+//! Dialing a machine's QUIC or TLS-over-TCP address (COMPAT M1, D): pinned
+//! certificate, ALPN regina/1, the auth preamble, then the usual hello.
 
 use super::line::{Callback, Line, handshake};
 use regina_proto::RpcError;
 use regina_proto::direct::{ALPN, SERVER_NAME, normalize_pin, preamble};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 #[derive(Debug)]
 struct Pin(String);
@@ -54,19 +56,36 @@ impl rustls::client::danger::ServerCertVerifier for Pin {
 }
 
 #[allow(deprecated)]
-pub async fn dial(core: &Arc<crate::core::Core>, name: &str, addr: &str, pin: &str, token: &str, cb: Callback) -> Result<Arc<Line>, RpcError> {
-    let fail = |e: String| RpcError::new("unreachable", e);
-    let pin = normalize_pin(pin).ok_or_else(|| fail("bad pin".into()))?;
-    let addr: std::net::SocketAddr = addr.parse().map_err(|e| fail(format!("{e}")))?;
-    let bind: std::net::SocketAddr = if addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
-    let mut ep = quinn::Endpoint::client(bind).map_err(|e| fail(e.to_string()))?;
+fn client_tls_config(pin: String) -> Result<rustls::ClientConfig, String> {
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| fail(e.to_string()))?
+        .map_err(|e| e.to_string())?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Pin(pin)))
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
+    Ok(tls)
+}
+
+async fn resolve_addr(addr: &str) -> Result<SocketAddr, String> {
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host(addr))
+        .await
+        .map_err(|_| format!("resolving {addr} timed out"))?
+        .map_err(|e| format!("cannot resolve {addr}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no address for {addr}"))
+}
+
+pub async fn dial(core: &Arc<crate::core::Core>, name: &str, addr: &str, pin: &str, token: &str, cb: Callback) -> Result<Arc<Line>, RpcError> {
+    let fail = |e: String| RpcError::new("unreachable", e);
+    let pin = normalize_pin(pin).ok_or_else(|| fail("bad pin".into()))?;
+    let addr = resolve_addr(addr).await.map_err(fail)?;
+    let bind: SocketAddr = if addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
+    let mut ep = quinn::Endpoint::client(bind).map_err(|e| fail(e.to_string()))?;
+    let tls = client_tls_config(pin).map_err(fail)?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| fail(e.to_string()))?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
     let mut tc = quinn::TransportConfig::default();
@@ -94,4 +113,25 @@ pub async fn dial(core: &Arc<crate::core::Core>, name: &str, addr: &str, pin: &s
     });
     line.keep_alive(Box::new((ep, conn)));
     Ok(line)
+}
+
+pub async fn dial_tcp(core: &Arc<crate::core::Core>, name: &str, addr: &str, pin: &str, token: &str, cb: Callback) -> Result<Arc<Line>, RpcError> {
+    let fail = |e: String| RpcError::new("unreachable", e);
+    let pin = normalize_pin(pin).ok_or_else(|| fail("bad pin".into()))?;
+    let sa = resolve_addr(addr).await.map_err(fail)?;
+    let tcp = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(sa))
+        .await
+        .map_err(|_| fail("tcp connect timed out".into()))?
+        .map_err(|e| fail(e.to_string()))?;
+    let _ = tcp.set_nodelay(true);
+    let tls = client_tls_config(pin).map_err(fail)?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+    let server_name = ServerName::try_from(SERVER_NAME.to_string()).map_err(|e| fail(e.to_string()))?;
+    let mut stream = tokio::time::timeout(Duration::from_secs(10), connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| fail("tls handshake timed out".into()))?
+        .map_err(|e| fail(e.to_string()))?;
+    stream.write_all(&preamble(token.as_bytes())).await.map_err(|e| fail(e.to_string()))?;
+    let (read, write) = tokio::io::split(stream);
+    handshake(core, name, Box::new(read), Box::new(write), "tcp", cb).await
 }

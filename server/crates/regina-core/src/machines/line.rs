@@ -131,7 +131,26 @@ pub struct Dial {
     pub target: String,
     pub via: bool,
     pub session: Option<String>,
-    pub quic: Option<(String, String)>,
+    pub quic_addrs: Vec<String>,
+    pub tcp_addrs: Vec<String>,
+    pub quic_cert_sha256: Option<String>,
+    pub quic_token: Option<String>,
+}
+
+/// Never prints `quic_token`.
+impl std::fmt::Debug for Dial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dial")
+            .field("name", &self.name)
+            .field("target", &self.target)
+            .field("via", &self.via)
+            .field("session", &self.session)
+            .field("quic_addrs", &self.quic_addrs)
+            .field("tcp_addrs", &self.tcp_addrs)
+            .field("quic_cert_sha256", &self.quic_cert_sha256)
+            .field("quic_token", &self.quic_token.as_ref().map(|t| format!("<{} bytes>", t.len())))
+            .finish()
+    }
 }
 
 /// The line `regina-core connect` runs behind (byte-exact, M1).
@@ -200,11 +219,30 @@ pub fn hello_params(core: &crate::core::Core, calls_you: &str) -> Value {
 
 /// Dials and says hello; returns the started line (its reader running).
 pub async fn connect(core: &Arc<crate::core::Core>, d: &Dial, on_call: Callback) -> Result<Arc<Line>, RpcError> {
-    if let Some((addr, pin)) = &d.quic
-        && let Some(tok) = core.config.quic_auth_token.clone().filter(|t| regina_proto::direct::token_ok(t))
-        && let Ok(l) = super::quic::dial(core, &d.name, addr, pin, &tok, on_call.clone()).await
-    {
-        return Ok(l);
+    let mut direct_err: Option<RpcError> = None;
+    let direct_tok = d
+        .quic_token
+        .as_deref()
+        .filter(|t| regina_proto::direct::token_ok(t))
+        .or_else(|| core.config.quic_auth_token.as_deref().filter(|t| regina_proto::direct::token_ok(t)));
+    if let (Some(pin), Some(tok)) = (d.quic_cert_sha256.as_deref(), direct_tok) {
+        for addr in &d.quic_addrs {
+            match super::quic::dial(core, &d.name, addr, pin, tok, on_call.clone()).await {
+                Ok(l) => return Ok(l),
+                Err(e) => direct_err = Some(e),
+            }
+        }
+        for addr in &d.tcp_addrs {
+            match super::quic::dial_tcp(core, &d.name, addr, pin, tok, on_call.clone()).await {
+                Ok(l) => return Ok(l),
+                Err(e) => direct_err = Some(e),
+            }
+        }
+    }
+    if d.target.trim().is_empty() {
+        return Err(direct_err.unwrap_or_else(|| {
+            RpcError::new("unreachable", format!("{} has no ssh target and no usable quic/tcp credentials", d.name))
+        }));
     }
     let argv = dial_argv(&core.paths, d);
     let mut cmd = tokio::process::Command::new(&argv[0]);

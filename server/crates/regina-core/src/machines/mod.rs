@@ -216,7 +216,10 @@ fn dial_of(m: &Machine) -> line::Dial {
         target: r.target.clone(),
         via: r.via,
         session: r.session.clone(),
-        quic: r.quic_addr.clone().zip(r.quic_cert_sha256.clone()),
+        quic_addrs: r.all_quic_addrs(),
+        tcp_addrs: r.all_tcp_addrs(),
+        quic_cert_sha256: r.quic_cert_sha256.clone(),
+        quic_token: r.quic_token.clone(),
     }
 }
 
@@ -478,6 +481,35 @@ fn machine_param(ctx: &Ctx, p: &Value) -> Result<Arc<Machine>, RpcError> {
     ctx.core.machines.find(x).ok_or_else(|| route::unknown(&ctx.core.machines, x))
 }
 
+fn str_list_param(p: &Value, key: &str) -> Result<Vec<String>, RpcError> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                let s = v.as_str().ok_or_else(|| RpcError::invalid(format!("{key} must be a list of strings")))?;
+                let s = s.trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(RpcError::invalid(format!("{key} must be a list of strings"))),
+    }
+}
+
+fn unique_name(core: &Core, machines: &Machines, base: &str) -> String {
+    let base = ids::clean_name(base).unwrap_or_else(|| "machine".into());
+    let mut n = base.clone();
+    let mut i = 2;
+    while machines.find(&n).is_some() || n == core.ident.name {
+        n = format!("{base}-{i}");
+        i += 1;
+    }
+    n
+}
+
 async fn add(ctx: &Ctx, p: &Value) -> RpcResult {
     let core = &ctx.core;
     let target = crate::api::str_param(p, "target")?;
@@ -485,14 +517,104 @@ async fn add(ctx: &Ctx, p: &Value) -> RpcResult {
     let (target, is_via) = match (target, via) {
         (_, Some(v)) if !v.trim().is_empty() => (v.to_string(), true),
         (Some(t), _) if !t.trim().is_empty() => (t.to_string(), false),
-        _ => return Err(RpcError::invalid("give target or via")),
+        _ => (String::new(), false),
     };
-    let name = crate::api::str_param(p, "name")?.map(String::from);
-    if let Some(n) = &name
-        && !ids::name_ok(n)
+
+    let quic_addr_param = crate::api::str_param(p, "quic_addr")?.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let mut quic_addrs = str_list_param(p, "quic_addrs")?;
+    if let Some(a) = &quic_addr_param
+        && !quic_addrs.iter().any(|x| x.eq_ignore_ascii_case(a))
     {
-        return Err(ids::bad_name(n));
+        quic_addrs.insert(0, a.clone());
     }
+    let quic_addr = quic_addrs.first().cloned();
+
+    let tcp_addr_param = crate::api::str_param(p, "tcp_addr")?.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let mut tcp_addrs = str_list_param(p, "tcp_addrs")?;
+    if let Some(a) = &tcp_addr_param
+        && !tcp_addrs.iter().any(|x| x.eq_ignore_ascii_case(a))
+    {
+        tcp_addrs.insert(0, a.clone());
+    }
+    let tcp_addr = tcp_addrs.first().cloned();
+
+    let quic_cert_sha256 = match crate::api::str_param(p, "quic_cert_sha256")?.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(regina_proto::direct::normalize_pin(raw).ok_or_else(|| RpcError::invalid("bad quic_cert_sha256 fingerprint"))?),
+        None => None,
+    };
+    let quic_token = match crate::api::str_param(p, "quic_token")?.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if !regina_proto::direct::token_ok(raw) {
+                return Err(RpcError::invalid("bad quic_token"));
+            }
+            Some(raw.to_string())
+        }
+        None => None,
+    };
+
+    let is_direct_only = target.is_empty();
+    if is_direct_only && ((quic_addr.is_none() && tcp_addr.is_none()) || quic_cert_sha256.is_none() || quic_token.is_none()) {
+        return Err(RpcError::invalid("give target, via, or pairing credentials (quic_addr, quic_cert_sha256, quic_token)"));
+    }
+
+    let replace = crate::api::bool_param(p, "replace")?;
+    let offline_ok = crate::api::bool_param(p, "offline_ok")?;
+    let core_id = crate::api::str_param(p, "core_id")?
+        .or(crate::api::str_param(p, "id")?)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_default();
+
+    let raw_name = crate::api::str_param(p, "name")?.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let name = match raw_name {
+        Some(n) if ids::name_ok(&n) => Some(n),
+        Some(n) if is_direct_only => ids::clean_name(&n),
+        Some(n) => return Err(ids::bad_name(&n)),
+        None => None,
+    };
+
+    let machines = &core.machines;
+    if !core_id.is_empty() && core_id == core.ident.id {
+        return Err(RpcError::refused("that is this core").hint("add another machine"));
+    }
+
+    // For direct/paired machines, check whether this host is already known (by core_id or quic_addr).
+    if is_direct_only {
+        let existing = machines.all().into_iter().find(|m| {
+            let r = m.rec.lock().unwrap();
+            (!core_id.is_empty() && !r.id.is_empty() && r.id == core_id)
+                || quic_addr
+                    .as_deref()
+                    .is_some_and(|qa| r.all_quic_addrs().iter().any(|x| x.eq_ignore_ascii_case(qa)))
+        });
+        if let Some(other) = existing {
+            let pin_changed = {
+                let r = other.rec.lock().unwrap();
+                r.quic_cert_sha256.is_some() && r.quic_cert_sha256 != quic_cert_sha256
+            };
+            if pin_changed && !replace {
+                return Err(RpcError::new("pin_changed", format!("{} is already paired with another certificate", other.name()))
+                    .hint("re-run with --replace to replace it"));
+            }
+            {
+                let mut r = other.rec.lock().unwrap();
+                if r.id.is_empty() && !core_id.is_empty() {
+                    r.id = core_id.clone();
+                }
+                r.quic_addr = quic_addr.clone();
+                r.quic_addrs = quic_addrs.clone();
+                r.tcp_addr = tcp_addr.clone();
+                r.tcp_addrs = tcp_addrs.clone();
+                r.quic_cert_sha256 = quic_cert_sha256.clone();
+                r.quic_token = quic_token.clone();
+            }
+            machines.save();
+            other.kick.notify_one();
+            return Ok(other.rec.lock().unwrap().api());
+        }
+    }
+
     let session = crate::api::str_param(p, "session")?.filter(|s| !s.is_empty()).map(String::from);
     let mut rec = MachineRec {
         name: name.clone().unwrap_or_else(|| "machine".into()),
@@ -500,10 +622,31 @@ async fn add(ctx: &Ctx, p: &Value) -> RpcResult {
         via: is_via,
         temporary: crate::api::bool_param(p, "temporary")?,
         session,
-        quic_addr: crate::api::str_param(p, "quic_addr")?.map(String::from),
-        quic_cert_sha256: crate::api::str_param(p, "quic_cert_sha256")?.map(String::from),
+        id: core_id.clone(),
+        quic_addr,
+        quic_cert_sha256,
+        quic_token,
+        quic_addrs,
+        tcp_addr,
+        tcp_addrs,
         ..Default::default()
     };
+
+    if is_direct_only && offline_ok {
+        let chosen = match name {
+            Some(n) if machines.find(&n).is_none() && n != core.ident.name => n,
+            Some(n) => unique_name(core, machines, &n),
+            None => unique_name(core, machines, rec.quic_addr.as_deref().unwrap_or("host")),
+        };
+        rec.name = chosen;
+        let m = Machine::new(rec);
+        machines.list.lock().unwrap().push(m.clone());
+        machines.save();
+        let v = m.rec.lock().unwrap().api();
+        tokio::spawn(supervise(core.clone(), m, None));
+        return Ok(v);
+    }
+
     let m = Machine::new(rec.clone());
     let l = line::connect(core, &dial_of(&m), callback(core, &m)).await?;
     let id = l.hello["core"]["id"].as_str().unwrap_or_default().to_string();
@@ -511,28 +654,49 @@ async fn add(ctx: &Ctx, p: &Value) -> RpcResult {
         l.close();
         return Err(RpcError::refused("that is this core").hint("add another machine"));
     }
-    let machines = &core.machines;
-    if let Some(other) = machines.find(&id) {
+    if !core_id.is_empty() && !id.is_empty() && id != core_id {
         l.close();
-        return Err(RpcError::new("already_added", format!("{} is already added as {:?}", rec.target, other.name())));
+        return Err(RpcError::new("unreachable", format!("a different core answers there ({id})")));
+    }
+    if let Some(other) = machines.find(&id) {
+        if replace && is_direct_only {
+            {
+                let mut r = other.rec.lock().unwrap();
+                r.quic_addr = rec.quic_addr.clone();
+                r.quic_addrs = rec.quic_addrs.clone();
+                r.tcp_addr = rec.tcp_addr.clone();
+                r.tcp_addrs = rec.tcp_addrs.clone();
+                r.quic_cert_sha256 = rec.quic_cert_sha256.clone();
+                r.quic_token = rec.quic_token.clone();
+            }
+            learn(core, &other, &l);
+            machines.save();
+            l.close();
+            other.kick.notify_one();
+            return Ok(other.rec.lock().unwrap().api());
+        }
+        l.close();
+        let label = if rec.target.is_empty() { rec.quic_addr.as_deref().unwrap_or(&id) } else { &rec.target };
+        return Err(RpcError::new("already_added", format!("{label} is already added as {:?}", other.name())));
     }
     let name = match name {
-        Some(n) => n,
-        None => {
-            let base = l.hello["core"]["name"].as_str().and_then(ids::clean_name).unwrap_or_else(|| "machine".into());
-            let mut n = base.clone();
-            let mut i = 2;
-            while machines.find(&n).is_some() || n == core.ident.name {
-                n = format!("{base}-{i}");
-                i += 1;
+        Some(n) => {
+            if machines.find(&n).is_some() || n == core.ident.name {
+                if is_direct_only {
+                    unique_name(core, machines, &n)
+                } else {
+                    l.close();
+                    return Err(RpcError::new("name_taken", format!("a machine is already named {n:?}")));
+                }
+            } else {
+                n
             }
-            n
+        }
+        None => {
+            let base = l.hello["core"]["name"].as_str().unwrap_or("machine");
+            unique_name(core, machines, base)
         }
     };
-    if machines.find(&name).is_some() || name == core.ident.name {
-        l.close();
-        return Err(RpcError::new("name_taken", format!("a machine is already named {name:?}")));
-    }
     rec.name = name;
     rec.id = id;
     *m.rec.lock().unwrap() = rec;

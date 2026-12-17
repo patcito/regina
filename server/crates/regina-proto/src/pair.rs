@@ -1,6 +1,6 @@
 //! Pairing links (COMPAT R): `regina://pair?v=1&n=..&id=..&q=..&t=..&pin=..&tok=..`.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Pairing {
     pub name: String,
     pub id: String,
@@ -8,6 +8,33 @@ pub struct Pairing {
     pub tcp: Vec<String>,
     pub pin: String,
     pub token: String,
+}
+
+/// Never prints the bearer token.
+impl std::fmt::Debug for Pairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pairing")
+            .field("name", &self.name)
+            .field("id", &self.id)
+            .field("quic", &self.quic)
+            .field("tcp", &self.tcp)
+            .field("pin", &self.pin)
+            .field("token", &format_args!("<{} bytes>", self.token.len()))
+            .finish()
+    }
+}
+
+/// Extracts a `regina://pair?...` link from raw input (plain text, `rgn pair`
+/// human output with QR art, or `rgn pair` JSON output `{"uri": "regina://pair?..."}`).
+pub fn extract_link(raw: &str) -> String {
+    if let Some(start) = raw.find("regina://pair?") {
+        let rest = &raw[start..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ',' | '}'))
+            .unwrap_or(rest.len());
+        return rest[..end].to_string();
+    }
+    raw.trim().to_string()
 }
 
 const MAX_LINK: usize = 8 * 1024;
@@ -148,5 +175,17 @@ mod tests {
         let plus = sample().link().replace("my%20box", "my+box");
         assert_eq!(Pairing::parse(&plus).unwrap().name, "my box");
         assert!(Pairing::parse(&format!("{}&zz=ignored", sample().link())).is_ok());
+    }
+
+    #[test]
+    fn debug_redacts_token_and_extract_link_finds_uri() {
+        let p = sample();
+        let dbg = format!("{p:?}");
+        assert!(!dbg.contains(&p.token), "Debug leaked token: {dbg}");
+        assert!(dbg.contains("<27 bytes>"), "Debug should show token length: {dbg}");
+
+        let noisy = format!("Scan this QR code:\n████\nLink: '{}' \n", p.link());
+        assert_eq!(extract_link(&noisy), p.link());
+        assert_eq!(Pairing::parse(&extract_link(&noisy)), Ok(p));
     }
 }

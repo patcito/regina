@@ -1247,6 +1247,32 @@ impl AppCore {
         &self.hosts
     }
 
+    /// Reconciles remote hosts with `regina-core`'s unified `machines.json`
+    /// store: adds machines added via `rgn`, updates changed credentials/names,
+    /// and removes remote hosts forgotten via `rgn machine rm` (keeping local
+    /// socket hosts untouched).
+    pub fn sync_from_core_machines(&mut self, machines: &[crate::core_hosts::CoreMachineRec]) -> bool {
+        let report = crate::core_hosts::reconcile_app_hosts_from_core(&mut self.hosts, &mut self.next_id, machines);
+        if !report.changed {
+            return false;
+        }
+        for id in &report.removed_ids {
+            self.backend_mut().forget(id);
+            self.mock.forget(id);
+            self.real.forget(id);
+            self.held.remove(id);
+            self.dropped.remove(id);
+        }
+        for id in &report.updated_ids {
+            self.backend_mut().forget(id);
+            self.held.remove(id);
+            self.dropped.remove(id);
+        }
+        self.hosts_dirty = true;
+        self.secrets_dirty = true;
+        true
+    }
+
     fn config(&self, id: &str) -> Option<HostConfig> {
         self.all_configs().into_iter().find(|h| h.id == id)
     }
