@@ -834,6 +834,17 @@ fn trimmed(t: &[char]) -> &[char] {
     &t[..t.iter().rposition(|&c| c != ' ').map_or(0, |i| i + 1)]
 }
 
+/// A blank cell in a prompt or margin: ASCII space or non-breaking space (Claude Code's `❯\u{a0}`).
+fn is_blank(c: char) -> bool {
+    matches!(c, ' ' | '\u{a0}')
+}
+
+/// A horizontal rule or box-drawing divider (e.g. Claude Code's `────`), never a continuation of typed input.
+fn is_rule(row: &[char]) -> bool {
+    let t = trimmed(row);
+    !t.is_empty() && t.iter().all(|&c| is_blank(c) || ('\u{2500}'..='\u{257f}').contains(&c))
+}
+
 /// A box border a program draws around its input.
 fn is_border(c: char) -> bool {
     matches!(c, '│' | '┃' | '║')
@@ -842,8 +853,8 @@ fn is_border(c: char) -> bool {
 /// Where the input starts on a row that holds a prompt mark: the first cell that is no
 /// blank or border must be a mark (`❯`, `›`, `>`, `»`) followed by a blank.
 fn mark_end(row: &[char]) -> Option<usize> {
-    let i = row.iter().position(|&c| c != ' ' && !is_border(c))?;
-    (matches!(row[i], '❯' | '›' | '>' | '»') && row.get(i + 1) == Some(&' ')).then_some(i + 2)
+    let i = row.iter().position(|&c| !is_blank(c) && !is_border(c))?;
+    (matches!(row[i], '❯' | '›' | '>' | '»') && row.get(i + 1).is_some_and(|&c| is_blank(c))).then_some(i + 2)
 }
 
 impl Fast {
@@ -874,10 +885,11 @@ impl Fast {
         // The input's left edge on this row: after the prompt mark, or where the row's text
         // begins (a row the program wrapped the input onto).
         let left = &snap.row[..col as usize];
-        let indent = match left.iter().position(|&c| c != ' ' && !is_border(c)) {
+        let indent = match left.iter().position(|&c| !is_blank(c) && !is_border(c)) {
             Some(i) => mark_end(&snap.row).filter(|&s| s <= col as usize).unwrap_or(i) as u16,
             None => col,
         };
+        let left_trimmed = &left[..left.iter().rposition(|&c| !is_blank(c)).map_or(0, |i| i + 1)];
         Some(Fast {
             row,
             start: col,
@@ -893,7 +905,7 @@ impl Fast {
             initial,
             alt: snap.alt,
             // An empty input: emptied by the last key, or a placeholder right after the program's prompt mark.
-            whole: fresh || (trimmed(&snap.row[..col as usize]).last().is_some_and(|c| matches!(c, '>' | '›' | '❯' | '$' | ':' | '»'))),
+            whole: fresh || left_trimmed.last().is_some_and(|c| matches!(c, '>' | '›' | '❯' | '$' | ':' | '»')),
             keymap,
             ops: VecDeque::new(),
             lines: vec![Line { text: Vec::new(), point: 0 }],
@@ -948,7 +960,7 @@ impl Fast {
         if edge < s + 2 {
             return None;
         }
-        let cont = |row: &[char]| row.len() == cols && row[..s].iter().all(|&c| c == ' ' || is_border(c)) && (edge == cols || row[edge] == first[edge]);
+        let cont = |row: &[char]| row.len() == cols && row[..s].iter().all(|&c| is_blank(c) || is_border(c)) && (edge == cols || row[edge] == first[edge]);
         let has_text = |row: &[char]| row[s..edge].iter().any(|&c| c != ' ');
         let filled = |row: &[char]| row[edge - 1] != ' ';
         let mut dn = d0;
@@ -1352,9 +1364,13 @@ impl Fast {
             } else if self.prefix_partial(row, cell_at) {
                 self.at_base = false;
                 return Verdict::Behind;
+            } else if self.cont.is_empty() {
+                return self.judge_flow(ctx, cell_at);
             } else {
                 return Verdict::Lost;
             }
+        } else if self.cont.is_empty() && caret.1 > row && caret.1 - row <= MAX_WRAP {
+            return self.judge_flow(ctx, cell_at);
         }
         let Some(live) = self.reads_at(row, cell_at) else { return Verdict::Gone };
         self.seen = self.seen.max(live.len());
@@ -1383,55 +1399,118 @@ impl Fast {
     fn judge_flow(&mut self, ctx: &PredictContext, cell_at: &impl Fn(u16, u16) -> Option<char>) -> Verdict {
         let caret = ctx.caret.unwrap_or(ctx.cursor);
         let reach = MAX_WRAP + self.nrows() as u16;
+        let above_caret = (1..=MAX_WRAP).filter_map(|d| caret.1.checked_sub(d));
         let near = (1..=reach).flat_map(|d| [self.row.checked_sub(d), self.row.checked_add(d)]).flatten();
-        let Some(row) = [Some(self.row), Some(caret.1)].into_iter().flatten().chain(near).find(|&r| r < ctx.rows && self.prefix_at(r, cell_at)) else {
+        let mut candidates = Vec::new();
+        for r in [self.row, caret.1].into_iter().chain(above_caret).chain(near) {
+            if r < ctx.rows && !candidates.contains(&r) && self.prefix_at(r, cell_at) {
+                candidates.push(r);
+            }
+        }
+        if candidates.is_empty() {
             return Verdict::Lost;
-        };
+        }
         // The program's rows of the line: the first after the prompt, then each row whose left
         // part is the line's (blanks, the border) and that holds text.
         let blank: Vec<char> = self.prefix[..self.indent as usize].iter().map(|&c| if is_border(c) { c } else { ' ' }).collect();
         let read = |from: u16, r: u16| -> Option<Vec<char>> { (from..self.limit).map(|c| cell_at(c, r)).collect() };
-        let Some(first) = read(self.start, row) else { return Verdict::Lost };
-        let mut rows = vec![trimmed(&first).to_vec()];
-        let mut r = row + 1;
-        while r < ctx.rows && rows.len() <= self.nrows() + MAX_WRAP as usize {
-            let left: Option<Vec<char>> = (0..self.indent).map(|c| cell_at(c, r)).collect();
-            let Some(text) = read(self.indent, r) else { break };
-            if left.as_deref() != Some(&blank[..]) || trimmed(&text).is_empty() {
+        let states: Vec<String> = self.lines.iter().map(|l| collapsed(&l.text)).collect();
+        let eval_slice = |slice: &[Vec<char>], join_space: bool| -> (Vec<char>, bool, Verdict) {
+            let mut live = Vec::new();
+            for (i, t) in slice.iter().enumerate() {
+                if i > 0 && join_space {
+                    live.push(' ');
+                }
+                live.extend_from_slice(t);
+            }
+            let shown = collapsed(&live);
+            let at_base = states[self.matched] == shown;
+            let verdict = if let Some(k) = (self.matched..self.lines.len()).rev().find(|&k| states[k] == shown) {
+                if k == self.matched { Verdict::Behind } else { Verdict::Confirm(k) }
+            } else if shown.is_empty()
+                || states.iter().any(|s| s.starts_with(&shown))
+                || (self.matched == 0 && shown == collapsed(&self.initial))
+                || self.history.iter().any(|h| collapsed(h).starts_with(&shown))
+            {
+                Verdict::Behind
+            } else {
+                let masked = live.iter().any(|&c| mask(c)) && !self.lines.iter().any(|l| l.text.iter().any(|&c| mask(c)));
+                Verdict::Differs { masked }
+            };
+            (live, at_base, verdict)
+        };
+
+        struct FlowMatch {
+            row: u16,
+            rows: Vec<Vec<char>>,
+            live: Vec<char>,
+            at_base: bool,
+            verdict: Verdict,
+        }
+        let mut best: Option<FlowMatch> = None;
+        for row in candidates {
+            let Some(first) = read(self.start, row) else { continue };
+            let mut rows = vec![trimmed(&first).to_vec()];
+            let mut r = row + 1;
+            while r < ctx.rows && rows.len() <= self.nrows() + MAX_WRAP as usize {
+                let left: Option<Vec<char>> = (0..self.indent).map(|c| cell_at(c, r).map(|ch| if is_blank(ch) { ' ' } else { ch })).collect();
+                let Some(text) = read(self.indent, r) else { break };
+                if left.as_deref() != Some(&blank[..]) || trimmed(&text).is_empty() || is_rule(&text) {
+                    break;
+                }
+                rows.push(trimmed(&text).to_vec());
+                r += 1;
+            }
+            let join_space = self.words || self.cont.is_empty();
+            let (mut live, mut at_base, mut verdict) = eval_slice(&rows, join_space);
+            if matches!(verdict, Verdict::Differs { .. }) && rows.len() > 1 && join_space {
+                let alt = eval_slice(&rows, false);
+                if !matches!(alt.2, Verdict::Differs { .. }) {
+                    (live, at_base, verdict) = alt;
+                }
+            }
+            // If an indented status/footer line sits directly below the input without a divider,
+            // trim rows strictly below the caret row when the rows up to it match our line.
+            if matches!(verdict, Verdict::Differs { .. }) && rows.len() > 1 {
+                let min_rows = if caret.1 >= row && (caret.1 - row) < rows.len() as u16 { (caret.1 - row) as usize + 1 } else { 1 };
+                for m in (min_rows..rows.len()).rev() {
+                    let cand = eval_slice(&rows[..m], join_space);
+                    if !matches!(cand.2, Verdict::Differs { .. }) {
+                        rows.truncate(m);
+                        (live, at_base, verdict) = cand;
+                        break;
+                    }
+                }
+            }
+            let matched = !matches!(verdict, Verdict::Differs { .. });
+            if matched {
+                best = Some(FlowMatch { row, rows, live, at_base, verdict });
                 break;
             }
-            rows.push(trimmed(&text).to_vec());
-            r += 1;
-        }
-        // Rows cut at the edge join as they are; rows wrapped at words join at a blank.
-        let mut live = Vec::new();
-        for (i, t) in rows.iter().enumerate() {
-            if i > 0 && self.words {
-                live.push(' ');
+            if best.is_none() {
+                best = Some(FlowMatch { row, rows, live, at_base, verdict });
             }
-            live.extend_from_slice(t);
         }
-        let shown = collapsed(&live);
-        self.seen = self.seen.max(live.len());
-        let states: Vec<String> = self.lines.iter().map(|l| collapsed(&l.text)).collect();
-        self.at_base = states[self.matched] == shown;
-        let verdict = if let Some(k) = (self.matched..self.lines.len()).rev().find(|&k| states[k] == shown) {
-            if k == self.matched { Verdict::Behind } else { Verdict::Confirm(k) }
-        } else if shown.is_empty()
-            || states.iter().any(|s| s.starts_with(&shown))
-            || (self.matched == 0 && shown == collapsed(&self.initial))
-            || self.history.iter().any(|h| collapsed(h).starts_with(&shown))
-        {
-            Verdict::Behind
-        } else {
-            let masked = live.iter().any(|&c| mask(c)) && !self.lines.iter().any(|l| l.text.iter().any(|&c| mask(c)));
-            Verdict::Differs { masked }
+        let Some(FlowMatch { row, rows, live, at_base, verdict }) = best else {
+            return Verdict::Lost;
         };
+        self.seen = self.seen.max(live.len());
+        self.at_base = at_base;
         // Re-anchored where the program draws the line, unless its rows would then run off the
         // screen (the program has not moved its box up for them yet).
-        if !matches!(verdict, Verdict::Differs { .. }) && row as usize + self.nrows() <= self.rows as usize {
-            self.row = row;
-            self.shifted = false;
+        if !matches!(verdict, Verdict::Differs { .. }) {
+            let need = self.nrows().max(rows.len());
+            if row as usize + need <= self.rows as usize {
+                self.row = row;
+                self.shifted = false;
+                if rows.len() > 1 {
+                    self.words = true;
+                    while self.nrows() < rows.len() {
+                        self.cont.push(blank.clone());
+                        self.grown += 1;
+                    }
+                }
+            }
         }
         if let Verdict::Confirm(k) = verdict
             && self.words
@@ -3499,5 +3578,137 @@ mod tests {
         rig.now += Duration::from_millis(50);
         rig.key(b"l");
         assert!(rig.p.is_showing(), "gate opened on time without cascading ({})", rig.p.decision());
+    }
+
+    #[test]
+    fn claude_nbsp_prompt_wrapping_and_shifting_up_does_not_double_line() {
+        // Reproduces Pat's screenshot bug: Claude Code prints `❯\u{a0}` (NBSP), a top and bottom
+        // horizontal divider `────`, and indented status lines below. When typing a long prompt
+        // that Claude Code wraps at a slightly narrower width (moving `❯\u{a0}` up by 1 row), the
+        // predictor must recognize `\u{a0}`, re-anchor to the moved prompt, and adopt the wrapped
+        // layout — never leaving a ghost/duplicate line on the old row or overwriting the divider
+        // at column 0.
+        let mut rig = Rig::new(PredictionMode::Agents, true);
+        rig.vt = Vt::new(117, 31);
+        rig.finished = (0..31).map(|r| row_of(&rig.vt, r)).collect();
+        let divider = "─".repeat(117);
+        let paint_claude = |rig: &mut Rig, prompt_row: u16, lines: &[&str], caret: (u16, u16)| {
+            let mut s = String::from("\x1b[?2026h\x1b[?1049h\x1b[?1003h\x1b[?25l");
+            // Submitted user message in transcript above the divider (also starts with `❯ `).
+            s.push_str("\x1b[20;1H\x1b[2K❯\u{a0}pour avoir un truc photorealiste");
+            // Clear the prompt region and draw divider, prompt rows, bottom divider, status lines.
+            for r in (prompt_row - 2)..=30 {
+                s.push_str(&format!("\x1b[{};1H\x1b[2K", r + 1));
+            }
+            s.push_str(&format!("\x1b[{};1H{divider}", prompt_row));
+            for (i, line) in lines.iter().enumerate() {
+                let lead = if i == 0 { "❯\u{a0}" } else { "  " };
+                s.push_str(&format!("\x1b[{};1H{lead}{line}", prompt_row as usize + 1 + i));
+            }
+            let bottom_div = prompt_row as usize + lines.len();
+            s.push_str(&format!("\x1b[{};1H{divider}", bottom_div + 1));
+            s.push_str(&format!("\x1b[{};1H   Fable 5.2 · effort: high", bottom_div + 2));
+            s.push_str(&format!("\x1b[{};1H    bypass permissions on · 1 shell", bottom_div + 3));
+            // Claude Code draws an inverse caret and parks its hidden cursor there.
+            s.push_str(&format!("\x1b[{};{}H\x1b[7m \x1b[27m\x1b[{};{}H\x1b[?2026l", caret.1 + 1, caret.0 + 1, caret.1 + 1, caret.0 + 1));
+            rig.out(s.as_bytes());
+        };
+
+        // Initial 1-row prompt on row 27 (0-indexed), bottom divider on row 28.
+        paint_claude(&mut rig, 27, &[""], (2, 27));
+        let first_part = "rajoute loption pour que je puisse pouvoir voir mon joueur de derriere en entier, fait un gars phtorealiste";
+        for c in first_part.chars() {
+            rig.key(c.to_string().as_bytes());
+        }
+        rig.ack();
+        paint_claude(&mut rig, 27, &[first_part], (2 + first_part.len() as u16, 27));
+        assert!(!rig.p.is_showing(), "first part confirmed on row 27");
+
+        // User types " avec": still fits within cols-1 (116), so Fast is still 1 row at row 27,
+        // but Claude Code wraps "avec" onto row 27 and shifts `❯\u{a0}` UP to row 26!
+        for c in " avec".chars() {
+            rig.key(c.to_string().as_bytes());
+        }
+        rig.ack();
+        paint_claude(&mut rig, 26, &[first_part, "avec"], (6, 27));
+        assert!(!rig.p.is_showing(), "wrapped prompt at row 26..27 must confirm, not stay stuck on row 27");
+        assert_eq!(rig.shows(26), format!("❯\u{a0}{first_part}"));
+        assert_eq!(rig.shows(27), "  avec", "no duplicate of first_part on row 27");
+
+        // User continues typing " full ri": predicted on row 27 at col 6, NEVER duplicating row 26
+        // and NEVER overwriting the bottom divider on row 28.
+        for c in " full ri".chars() {
+            rig.key(c.to_string().as_bytes());
+        }
+        assert!(rig.p.is_showing());
+        assert_eq!(rig.shows(26), format!("❯\u{a0}{first_part}"));
+        assert_eq!(rig.shows(27), "  avec full ri", "continued on row 27 at indent 2, no double line");
+        assert_eq!(rig.shows(28), divider, "bottom divider on row 28 must stay intact");
+
+        // Even if Claude Code lags and repaints while streaming (still showing only `avec`),
+        // there must still be no double line and the divider must stay intact.
+        paint_claude(&mut rig, 26, &[first_part, "avec"], (6, 27));
+        assert_eq!(rig.shows(26), format!("❯\u{a0}{first_part}"));
+        assert_eq!(rig.shows(27), "  avec full ri");
+        assert_eq!(rig.shows(28), divider);
+    }
+
+    #[test]
+    fn prompt_shifted_while_streaming_with_parked_cursor_reanchors_without_double_line() {
+        // While Claude Code streams/scrolls output, the 1-row prompt moves up by 1 row and the
+        // hidden cursor is parked at the bottom row (no inverse cell during a frame). The run must
+        // re-anchor to the moved prompt instead of returning Lost and painting a duplicate line on
+        // the old row.
+        let (mut rig, _agent) = started(Kind::Claude, PredictionMode::Agents, true);
+        rig.out(b"\x1b[?2026h\x1b[21;1H\x1b[2K\xe2\x9d\xaf\xc2\xa0\x1b[7m \x1b[27m\x1b[21;3H\x1b[?2026l");
+        for c in "hello world".chars() {
+            rig.key(c.to_string().as_bytes());
+        }
+        // Claude Code shifts the prompt up from row 20 (1-indexed 21) to row 19 (1-indexed 20)
+        // while streaming, with an earlier `❯` message in the transcript above and cursor parked
+        // at row 24.
+        rig.out(
+            b"\x1b[?2026h\x1b[15;1H\x1b[2K\xe2\x9d\xaf\xc2\xa0older message\x1b[20;1H\x1b[2K\xe2\x9d\xaf\xc2\xa0hello\x1b[21;1H\x1b[2K\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\x1b[24;1H\x1b[?2026l",
+        );
+        assert_eq!(rig.shows(19), "❯\u{a0}hello world", "overlay re-anchored to row 19");
+        assert_eq!(rig.shows(20), "────", "old row 20 not overwritten with a duplicate line");
+    }
+
+    #[test]
+    fn fast_grown_before_claude_wraps_reanchors_without_footer_interference() {
+        // User types past cols-1 before Claude Code echoes (so Fast grows to 2 rows first), and
+        // Claude Code then renders the wrapped prompt 1 row higher with an indented status line
+        // directly below (no bottom divider). Fast must re-anchor to the new row, keep indent 2,
+        // and not slurp the indented status line into a Differs verdict.
+        let mut rig = Rig::new(PredictionMode::Agents, true);
+        rig.vt = Vt::new(117, 31);
+        rig.finished = (0..31).map(|r| row_of(&rig.vt, r)).collect();
+        let divider = "─".repeat(117);
+        rig.out(
+            format!(
+                "\x1b[?2026h\x1b[?1049h\x1b[?1003h\x1b[?25l\x1b[27;1H{divider}\x1b[28;1H❯\u{a0}\x1b[7m \x1b[27m\x1b[29;1H   Fable 5.2 · effort: high\x1b[28;3H\x1b[?2026l"
+            )
+            .as_bytes(),
+        );
+        let first_part = "rajoute loption pour que je puisse pouvoir voir mon joueur de derriere en entier, fait un gars phtorealiste";
+        let full = format!("{first_part} avec full ri");
+        for c in full.chars() {
+            rig.key(c.to_string().as_bytes());
+        }
+        // Before Claude Code echoes, Fast's wrapped continuation row must be indented to col 2 (not col 0).
+        assert!(rig.shows(28).starts_with("  full ri"), "continuation indented to col 2: {:?}", rig.shows(28));
+        // Now Claude Code echoes wrapped at `first_part` / `avec full ri`, shifted up 1 row, with
+        // an indented status line directly below.
+        rig.ack();
+        rig.out(
+            format!(
+                "\x1b[?2026h\x1b[26;1H\x1b[2K{divider}\x1b[27;1H\x1b[2K❯\u{a0}{first_part}\x1b[28;1H\x1b[2K  avec full ri\x1b[7m \x1b[27m\x1b[29;1H\x1b[2K   Fable 5.2 · effort: high\x1b[28;15H\x1b[?2026l"
+            )
+            .as_bytes(),
+        );
+        assert!(!rig.p.is_showing(), "confirmed despite indented status line below");
+        assert_eq!(rig.shows(26), format!("❯\u{a0}{first_part}"));
+        assert_eq!(rig.shows(27), "  avec full ri");
+        assert_eq!(rig.shows(28), "   Fable 5.2 · effort: high");
     }
 }
