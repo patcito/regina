@@ -181,7 +181,7 @@ class PlayPublishTests(unittest.TestCase):
         self.assertEqual(doc.get("permissions"), {}, "top-level permissions must be empty {}")
 
         on_cfg = doc.get("on") or doc.get(True)
-        self.assertEqual(on_cfg["release"]["types"], ["published"])
+        self.assertNotIn("release", on_cfg, "play-release.yml must be dispatch-only (no release: published red runs)")
         self.assertIn("tag", on_cfg["workflow_dispatch"]["inputs"])
 
         job = doc["jobs"]["publish-play"]
