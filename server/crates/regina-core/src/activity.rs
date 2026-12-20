@@ -302,7 +302,7 @@ pub fn title_task(title: &str) -> &str {
 fn generic(word: &str, names: &[&str]) -> bool {
     const PROGRAMS: &[&str] = &[
         "claude", "claude code", "codex", "openai codex", "gemini", "gemini cli", "opencode", "aider", "amp", "goose", "cursor",
-        "cursor agent", "copilot", "qwen", "qwen code", "crush", "droid", "kiro",
+        "cursor agent", "copilot", "qwen", "qwen code", "crush", "droid", "kiro", "deesh", "deepshell",
     ];
     const BUSY: &[&str] = &["idle", "working", "working…", "working...", "waiting", "ready", "busy", "thinking", "running", "done"];
     let w = word.trim().trim_end_matches(['…', '.']).to_lowercase();
