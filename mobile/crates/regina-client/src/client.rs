@@ -259,30 +259,61 @@ impl Client {
             .name("regina-client".into())
             .spawn(move || {
                 let _ = worker.io_thread.set(std::thread::current().id());
-                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
-                match runtime {
-                    Ok(rt) => {
-                        // A panic here used to end the thread in silence and leave the
-                        // state where it was (Connecting, for ever): say it and stop.
-                        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            rt.block_on(supervise(worker.clone(), rx))
-                        }));
-                        if let Err(panic) = run {
-                            let why = panic
-                                .downcast_ref::<&str>()
-                                .map(|s| s.to_string())
-                                .or_else(|| panic.downcast_ref::<String>().cloned())
-                                .unwrap_or_else(|| "unknown panic".into());
-                            crate::logcat::error(&format!("{}: the network thread panicked: {why}", worker.who()));
-                            worker.set_state(ConnectionState::Failed {
-                                error: Error::new(ErrorKind::Unreachable, format!("the connection stopped: {why}")),
-                            });
+                let mut rx = rx;
+                let mut runtime_rebuilt = false;
+                loop {
+                    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                    match runtime {
+                        Ok(rt) => {
+                            // A panic here used to end the thread in silence and leave the
+                            // state where it was (Connecting, for ever): say it and stop.
+                            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                rt.block_on(supervise(worker.clone(), rx, runtime_rebuilt))
+                            }));
+                            match run {
+                                Ok(SuperviseExit::RebuildRuntime(next_rx)) => {
+                                    // Detach teardown so a wedged blocking DNS lookup on the old
+                                    // runtime cannot stall recovery on the fresh runtime.
+                                    rt.shutdown_background();
+                                    rx = next_rx;
+                                    runtime_rebuilt = true;
+                                    continue;
+                                }
+                                Ok(SuperviseExit::Shutdown) => {
+                                    rt.shutdown_background();
+                                }
+                                Err(panic) => {
+                                    rt.shutdown_background();
+                                    let why = panic
+                                        .downcast_ref::<&str>()
+                                        .map(|s| s.to_string())
+                                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                                        .unwrap_or_else(|| "unknown panic".into());
+                                    crate::logcat::error(&format!(
+                                        "{}: the network thread panicked: {why}",
+                                        worker.who()
+                                    ));
+                                    worker.set_state(ConnectionState::Failed {
+                                        error: Error::new(
+                                            ErrorKind::Unreachable,
+                                            format!("the connection stopped: {why}"),
+                                        ),
+                                    });
+                                }
+                            }
+                            crate::logcat::info(&format!("{}: network thread ends", worker.who()));
+                            break;
                         }
-                        crate::logcat::info(&format!("{}: network thread ends", worker.who()));
+                        Err(e) => {
+                            worker.set_state(ConnectionState::Failed {
+                                error: Error::new(
+                                    ErrorKind::Unreachable,
+                                    format!("cannot start the network runtime: {e}"),
+                                ),
+                            });
+                            break;
+                        }
                     }
-                    Err(e) => worker.set_state(ConnectionState::Failed {
-                        error: Error::new(ErrorKind::Unreachable, format!("cannot start the network runtime: {e}")),
-                    }),
                 }
             })
             .expect("spawn the client thread");
@@ -839,9 +870,44 @@ fn suspend_all(shared: &Shared) {
     }
 }
 
-async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
+enum SuperviseExit {
+    Shutdown,
+    RebuildRuntime(tmpsc::UnboundedReceiver<Cmd>),
+}
+
+/// How [`supervise`] reacts when `conn::race` overruns its outer `deadline`.
+/// Every lookup and dial inside `conn::race` has its own inner timeout well
+/// below `deadline`, so hitting the outer bound means either the OS froze the
+/// process across the deadline (Android Cached App Freezer / Doze) or the
+/// current-thread Tokio runtime is wedged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundOverrunAction {
+    /// First overrun: drop the stale race and retry immediately without backoff.
+    RetryNow,
+    /// Second consecutive overrun: rebuild the Tokio runtime from scratch.
+    RebuildRuntime,
+    /// Even a freshly rebuilt runtime overran: report the timeout and back off.
+    FailAndBackoff,
+}
+
+fn bound_overrun_action(consecutive_overruns: u32, runtime_rebuilt: bool) -> BoundOverrunAction {
+    if consecutive_overruns <= 1 && !runtime_rebuilt {
+        BoundOverrunAction::RetryNow
+    } else if !runtime_rebuilt {
+        BoundOverrunAction::RebuildRuntime
+    } else {
+        BoundOverrunAction::FailAndBackoff
+    }
+}
+
+async fn supervise(
+    shared: Arc<Shared>,
+    mut rx: tmpsc::UnboundedReceiver<Cmd>,
+    mut runtime_rebuilt: bool,
+) -> SuperviseExit {
     let mut attempt = 0u32;
     let mut auth_strikes = 0u32;
+    let mut bound_overruns = 0u32;
     let mut choice = Choice { quic_failures: 0, on_tcp_since: None };
     let mut forced: Option<Transport> = None;
     let mut stopped = false;
@@ -851,7 +917,7 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
             suspend_all(&shared);
             loop {
                 match rx.recv().await {
-                    None | Some(Cmd::Shutdown) => return,
+                    None | Some(Cmd::Shutdown) => return SuperviseExit::Shutdown,
                     Some(Cmd::Reconnect) => break,
                     Some(other) => {
                         let _ = refuse_while_down(&shared, other);
@@ -860,6 +926,8 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
             }
             stopped = false;
             attempt = 0;
+            bound_overruns = 0;
+            runtime_rebuilt = false;
         }
         attempt += 1;
         let host = shared.host.lock().unwrap().clone();
@@ -896,32 +964,66 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
             );
             tokio::pin!(dialing);
             loop {
+                // Biased: explicit commands (Reconnect on foreground resume, Shutdown)
+                // and an already-finished dial always take precedence over an expired
+                // outer deadline after an OS freeze/suspend.
                 tokio::select! {
-                    r = &mut dialing => break r,
-                    () = &mut bound => {
-                        let e = Error::new(
-                            ErrorKind::Timeout,
-                            format!("no address answered within {} s", deadline.as_secs().max(1)),
-                        );
-                        crate::logcat::error(&format!("{}: attempt {attempt} overran its bound: {e}", shared.who()));
-                        break (Err(e), Vec::new(), tokio::task::JoinSet::new());
-                    }
+                    biased;
                     cmd = rx.recv() => match cmd {
-                        None => return,
+                        None => return SuperviseExit::Shutdown,
                         Some(cmd) => match refuse_while_down(&shared, cmd) {
-                            Some(End::Shutdown) => return,
+                            Some(End::Shutdown) => return SuperviseExit::Shutdown,
                             Some(End::Disconnect) => {
                                 stopped = true;
+                                bound_overruns = 0;
+                                runtime_rebuilt = false;
                                 continue 'supervise;
                             }
                             // Reconnect: start over now, with the host as it is now.
                             Some(_) => {
                                 attempt = 0;
+                                bound_overruns = 0;
+                                runtime_rebuilt = false;
                                 continue 'supervise;
                             }
                             None => {}
                         },
                     },
+                    r = &mut dialing => {
+                        bound_overruns = 0;
+                        runtime_rebuilt = false;
+                        break r;
+                    }
+                    () = &mut bound => {
+                        bound_overruns += 1;
+                        match bound_overrun_action(bound_overruns, runtime_rebuilt) {
+                            BoundOverrunAction::RetryNow => {
+                                crate::logcat::warn(&format!(
+                                    "{}: attempt {attempt} overran its {} ms bound (elapsed {} ms; likely OS freeze/suspend): retrying immediately",
+                                    shared.who(),
+                                    ms(deadline),
+                                    ms(since.elapsed()),
+                                ));
+                                attempt = 0;
+                                continue 'supervise;
+                            }
+                            BoundOverrunAction::RebuildRuntime => {
+                                crate::logcat::error(&format!(
+                                    "{}: attempt {attempt} overran its bound {bound_overruns} times in a row: rebuilding network runtime",
+                                    shared.who(),
+                                ));
+                                return SuperviseExit::RebuildRuntime(rx);
+                            }
+                            BoundOverrunAction::FailAndBackoff => {
+                                let e = Error::new(
+                                    ErrorKind::Timeout,
+                                    format!("no address answered within {} s", deadline.as_secs().max(1)),
+                                );
+                                crate::logcat::error(&format!("{}: attempt {attempt} overran its bound: {e}", shared.who()));
+                                break (Err(e), Vec::new(), tokio::task::JoinSet::new());
+                            }
+                        }
+                    }
                 }
             }
         };
@@ -1012,7 +1114,7 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
                 ));
                 suspend_all(&shared);
                 match end {
-                    End::Shutdown => return,
+                    End::Shutdown => return SuperviseExit::Shutdown,
                     End::Disconnect => stopped = true,
                     End::Reconnect => {}
                     End::Migrate(t) => forced = Some(t),
@@ -1040,7 +1142,7 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
                     shared.set_state(ConnectionState::Failed { error: e });
                     loop {
                         match rx.recv().await {
-                            None | Some(Cmd::Shutdown) => return,
+                            None | Some(Cmd::Shutdown) => return SuperviseExit::Shutdown,
                             Some(Cmd::Reconnect) => break,
                             Some(Cmd::Disconnect) => {
                                 stopped = true;
@@ -1053,6 +1155,8 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
                     }
                     attempt = 0;
                     auth_strikes = 0;
+                    bound_overruns = 0;
+                    runtime_rebuilt = false;
                     continue;
                 }
                 let wait = if e.kind == ErrorKind::AuthRejected {
@@ -1065,16 +1169,27 @@ async fn supervise(shared: Arc<Shared>, mut rx: tmpsc::UnboundedReceiver<Cmd>) {
                 tokio::pin!(sleep);
                 loop {
                     tokio::select! {
-                        _ = &mut sleep => break,
+                        biased;
                         cmd = rx.recv() => match cmd {
-                            None => return,
+                            None => return SuperviseExit::Shutdown,
                             Some(cmd) => match refuse_while_down(&shared, cmd) {
-                                Some(End::Shutdown) => return,
-                                Some(End::Disconnect) => { stopped = true; break }
-                                Some(_) => { attempt = 0; break }
+                                Some(End::Shutdown) => return SuperviseExit::Shutdown,
+                                Some(End::Disconnect) => {
+                                    stopped = true;
+                                    bound_overruns = 0;
+                                    runtime_rebuilt = false;
+                                    break;
+                                }
+                                Some(_) => {
+                                    attempt = 0;
+                                    bound_overruns = 0;
+                                    runtime_rebuilt = false;
+                                    break;
+                                }
                                 None => {}
                             },
                         },
+                        _ = &mut sleep => break,
                     }
                 }
             }
@@ -1385,7 +1500,10 @@ impl<'a> Session<'a> {
         if let Some(t) = dg_task {
             t.abort();
         }
-        let _ = tokio::time::timeout(Duration::from_millis(200), writer_task).await;
+        let mut writer_task = writer_task;
+        if tokio::time::timeout(Duration::from_millis(200), &mut writer_task).await.is_err() {
+            writer_task.abort();
+        }
         end
     }
 
@@ -2114,5 +2232,16 @@ mod tests {
             *events.lock().unwrap(),
             vec![Event::Workspaces, Event::Terminals, Event::Workspaces]
         );
+    }
+
+    #[test]
+    fn bound_overrun_retries_immediately_then_rebuilds_runtime_then_backs_off() {
+        // First overrun (e.g. waking from an OS freeze across `deadline`): retry at once.
+        assert_eq!(bound_overrun_action(1, false), BoundOverrunAction::RetryNow);
+        // Second consecutive overrun without a normal dial: rebuild the Tokio runtime.
+        assert_eq!(bound_overrun_action(2, false), BoundOverrunAction::RebuildRuntime);
+        // Even a freshly rebuilt runtime overrunning must surface the timeout and back off.
+        assert_eq!(bound_overrun_action(1, true), BoundOverrunAction::FailAndBackoff);
+        assert_eq!(bound_overrun_action(2, true), BoundOverrunAction::FailAndBackoff);
     }
 }
