@@ -423,7 +423,7 @@ struct MockGit {
 /// One process of every agent in 0.1.27's table besides the demo's claude, codex and gemini, as it runs
 /// (`run` or `match`): each resolves to its own entry (`crate::programs`).
 const ZOO: [&str; 21] = [
-    "pi", "pig", "opencode", "cursor-agent", "copilot", "amp", "grok", "dsh-tui", "goose", "agy", "kimi", "kiro-cli", "hermes",
+    "pi", "pig", "opencode", "cursor-agent", "copilot", "amp", "grok", "deesh", "goose", "agy", "kimi", "kiro-cli", "hermes",
     "mastracode", "qodercli", "muse", "crush", "command-code", "prime-agent", "ollama", "omp",
 ];
 

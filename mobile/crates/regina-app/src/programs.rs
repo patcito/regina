@@ -289,8 +289,11 @@ mod tests {
     fn agents_shells_tools_and_what_interpreters_run() {
         assert_eq!(key(Some("claude-code"), &["/bin/zsh"]), "claude");
         assert_eq!(key(Some("grok-build"), &["/bin/zsh"]), "grok");
-        assert_eq!(key(Some("dsh-tui"), &["/bin/zsh"]), "dsh-tui");
-        assert_eq!(key(None, &["dsh-tui"]), "dsh-tui");
+        assert_eq!(key(Some("deesh"), &["/bin/zsh"]), "deesh");
+        assert_eq!(key(None, &["deesh"]), "deesh");
+        assert_eq!(key(Some("deepshell"), &["/bin/zsh"]), "deesh");
+        assert_eq!(key(Some("dsh-tui"), &["/bin/zsh"]), "deesh");
+        assert_eq!(key(None, &["dsh-tui"]), "deesh");
         assert_eq!(key(Some("goose"), &["/bin/zsh"]), "goose");
         assert_eq!(key(None, &["goose"]), "goose");
         assert_eq!(key(None, &["agent"]), "cursor");
@@ -390,5 +393,32 @@ mod tests {
         assert_eq!(find(&custom, "BETA").map(|(k, _)| k), Some("beta"));
         assert_eq!(find(&custom, "GAMMA").map(|(k, _)| k), Some("beta"));
         assert_eq!(find(&custom, "agent").map(|(k, _)| k), Some("agent"));
+    }
+
+    #[test]
+    fn deepshell_matches_deesh_deepshell_and_legacy_dsh_tui() {
+        assert!(is_agent_key("deesh"));
+        let by_osc = of(Some("deesh"), &["/bin/zsh".into()]);
+        assert_eq!(
+            (by_osc.key.as_str(), by_osc.name.as_str(), by_osc.icon.as_str(), by_osc.agent),
+            ("deesh", "DeepShell", "dsh-tui.svg", true)
+        );
+        let by_argv = of(None, &["/usr/local/bin/deesh".into()]);
+        assert_eq!(
+            (by_argv.key.as_str(), by_argv.name.as_str(), by_argv.icon.as_str(), by_argv.agent),
+            ("deesh", "DeepShell", "dsh-tui.svg", false)
+        );
+        let by_name = of(Some("DeepShell"), &[]);
+        assert_eq!((by_name.key.as_str(), by_name.name.as_str()), ("deesh", "DeepShell"));
+        let legacy_osc = of(Some("dsh-tui"), &["/bin/zsh".into()]);
+        assert_eq!(
+            (legacy_osc.key.as_str(), legacy_osc.name.as_str(), legacy_osc.icon.as_str(), legacy_osc.agent),
+            ("deesh", "DeepShell", "dsh-tui.svg", true)
+        );
+        let legacy_argv = of(None, &["dsh-tui".into()]);
+        assert_eq!(
+            (legacy_argv.key.as_str(), legacy_argv.name.as_str(), legacy_argv.icon.as_str()),
+            ("deesh", "DeepShell", "dsh-tui.svg")
+        );
     }
 }
