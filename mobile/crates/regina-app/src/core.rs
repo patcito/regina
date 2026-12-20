@@ -1455,11 +1455,25 @@ impl AppCore {
         }
     }
 
+    /// A gap between foreground ticks this long means the app was backgrounded,
+    /// suspended, or frozen by the OS and just resumed.
+    const RESUME_GAP_MS: f64 = 10_000.0;
+
     /// Wakes any host currently waiting in backoff/reconnecting (e.g. when the
     /// app returns to the foreground) so it dials immediately instead of
     /// waiting out its backoff timer. Leaves manually disconnected (`held`),
     /// `dropped`, `Failed`, and already-connected hosts untouched.
     pub fn wake_reconnecting(&mut self) {
+        if !self.auto_reconnect {
+            return;
+        }
+        // Drain any state transitions that arrived while the app was suspended
+        // before inspecting each host's state.
+        self.tick(self.now);
+        self.wake_reconnecting_now();
+    }
+
+    fn wake_reconnecting_now(&mut self) {
         if !self.auto_reconnect {
             return;
         }
@@ -1489,10 +1503,12 @@ impl AppCore {
     /// Advances to `now_ms`: dials hosts never dialled, drains the backend's
     /// events into the log, alerts and learned pins.
     pub fn tick(&mut self, now_ms: f64) {
+        let prev = self.now;
         if now_ms.is_finite() {
             self.now = self.now.max(now_ms);
         }
         let now = self.now;
+        let resumed = prev > 0.0 && now - prev >= Self::RESUME_GAP_MS;
         for c in self.all_configs() {
             let first = !self.dialled.contains(&c.id);
             if self.backend().state(&c.id) == ConnectionState::Disconnected
@@ -1678,6 +1694,9 @@ impl AppCore {
                 self.last_rows_rev.insert(h.id.clone(), r);
                 self.last_rows_has_machines.insert(h.id.clone(), has_machines);
             }
+        }
+        if resumed {
+            self.wake_reconnecting_now();
         }
     }
 
@@ -4232,5 +4251,122 @@ mod tests {
             .filter(|s| !s.is_empty())
             .collect();
         assert_eq!(reordered[0], moved);
+    }
+
+    #[test]
+    fn tick_resume_gap_wakes_reconnecting_hosts() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct ReconnectProbe {
+            state: ConnectionState,
+            connect_calls: Rc<RefCell<u32>>,
+            transition_on_poll: bool,
+        }
+        impl Backend for ReconnectProbe {
+            fn connect(&mut self, _host: &HostConfig, _now_ms: f64) {
+                *self.connect_calls.borrow_mut() += 1;
+            }
+            fn disconnect(&mut self, _host: &str) {}
+            fn forget(&mut self, _host: &str) {}
+            fn state(&self, _host: &str) -> ConnectionState {
+                self.state.clone()
+            }
+            fn workspaces(&self, _host: &str) -> Vec<Workspace> {
+                Vec::new()
+            }
+            fn server_info(&self, _host: &str) -> Option<crate::backend::ServerInfo> {
+                None
+            }
+            fn diagnostics(&self, _host: &str) -> crate::backend::Diagnostics {
+                crate::backend::Diagnostics::default()
+            }
+            fn attach(
+                &mut self,
+                _key: &TerminalKey,
+                _cols: u16,
+                _rows: u16,
+            ) -> Result<crate::backend::Attached, BackendError> {
+                Err(BackendError::Unsupported("probe".into()))
+            }
+            fn detach(&mut self, _key: &TerminalKey) {}
+            fn send_input(&mut self, _key: &TerminalKey, _bytes: &[u8], _now_ms: f64) -> Result<u64, BackendError> {
+                Ok(0)
+            }
+            fn resize(&mut self, _key: &TerminalKey, _cols: u16, _rows: u16) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn create_terminal(&mut self, _host: &str, _workspace: &str, _now_ms: f64) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn close_terminal(&mut self, _key: &TerminalKey) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn rename_terminal(&mut self, _key: &TerminalKey, _title: &str) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn screen(&self, _key: &TerminalKey) -> Option<Screen> {
+                None
+            }
+            fn poll(&mut self, _now_ms: f64) -> Vec<BackendEvent> {
+                if self.transition_on_poll {
+                    self.transition_on_poll = false;
+                    self.state = ConnectionState::Reconnecting {
+                        attempt: 7,
+                        reason: "no address answered within 11 s".into(),
+                    };
+                }
+                Vec::new()
+            }
+            fn kind(&self) -> &'static str {
+                "probe"
+            }
+        }
+
+        let make_cfg = || HostConfig {
+            id: "fw".into(),
+            name: "fw".into(),
+            address: "100.64.0.7".into(),
+            port: 4433,
+            cert_sha256: "ab".repeat(32),
+            token: "tok".into(),
+            ..HostConfig::default()
+        };
+
+        let calls = Rc::new(RefCell::new(0u32));
+        let backend = ReconnectProbe {
+            state: ConnectionState::Reconnecting {
+                attempt: 7,
+                reason: "no address answered within 11 s".into(),
+            },
+            connect_calls: calls.clone(),
+            transition_on_poll: false,
+        };
+        let mut app = AppCore::new(Box::new(backend));
+        app.hosts.push(make_cfg());
+        app.dialled.insert("fw".into());
+
+        // Normal 1 s foreground ticks do not interrupt backoff.
+        app.tick(1_000.0);
+        app.tick(2_000.0);
+        assert_eq!(*calls.borrow(), 0);
+
+        // A >= 10 s gap (returning from Android background/Doze) wakes the host immediately.
+        app.tick(25_000.0);
+        assert_eq!(*calls.borrow(), 1);
+
+        // `wake_reconnecting()` polls first so a state transition that arrived while
+        // suspended is observed and woken immediately.
+        let calls2 = Rc::new(RefCell::new(0u32));
+        let backend2 = ReconnectProbe {
+            state: ConnectionState::Connected { transport: Transport::Quic },
+            connect_calls: calls2.clone(),
+            transition_on_poll: true,
+        };
+        let mut app2 = AppCore::new(Box::new(backend2));
+        app2.hosts.push(make_cfg());
+        app2.dialled.insert("fw".into());
+        app2.wake_reconnecting();
+        assert_eq!(*calls2.borrow(), 1);
     }
 }
