@@ -11,6 +11,7 @@ pub mod file_links;
 pub mod file_browser;
 pub mod attention;
 pub mod backend;
+pub mod blocks;
 pub mod core_hosts;
 pub mod core_local;
 pub mod app_update;

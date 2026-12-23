@@ -898,6 +898,7 @@ dependencies = [
 name = "regina-proto"
 version = "0.1.72"
 dependencies = [
+ "serde",
  "serde_json",
 ]
 

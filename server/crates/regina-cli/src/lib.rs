@@ -8,6 +8,7 @@ mod agent;
 pub mod args;
 mod attach;
 pub mod autostart;
+mod block;
 pub mod client;
 mod connect;
 mod files;
@@ -197,6 +198,7 @@ fn dispatch(ctx: &mut Ctx, args: &[String]) -> RpcResult<i32> {
             terminal::run_command(ctx, &cmd, rest)
         }
         "attach" => attach::main(ctx, rest),
+        "block" => block::main(ctx, rest),
         "agent" => agent::main(ctx, rest),
         "telegram" => telegram::main(ctx, rest),
         "exec" | "file" | "cp" | "forward" => files::main(ctx, &cmd, rest),
