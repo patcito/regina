@@ -75,6 +75,8 @@ pub struct Core {
     pub importing: AtomicBool,
     /// The Telegram bridge (docs/telegram-bridge.md).
     pub telegram: crate::telegram::Bridge,
+    /// Custom blocks plugin registry, persistence, and HTTP bridge (docs/blocks.md).
+    pub blocks: crate::blocks::Blocks,
 }
 
 impl Core {
@@ -114,6 +116,7 @@ impl Core {
             import_running: Mutex::new(None),
             importing: AtomicBool::new(false),
             telegram: crate::telegram::Bridge::default(),
+            blocks: crate::blocks::Blocks::default(),
         })
     }
 

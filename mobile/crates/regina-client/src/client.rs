@@ -91,6 +91,8 @@ struct Inner {
     workspaces_rev: u64,
     /// Bumped whenever `history` appends an event so callers can skip re-formatting unchanged logs.
     history_rev: u64,
+    /// Bumped whenever the core emits a `block.*` event.
+    blocks_rev: u64,
 }
 
 /// One attachment's bookkeeping, shared by its handle and the client thread.
@@ -165,6 +167,11 @@ impl Shared {
         }
     }
 
+    fn bump_blocks(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.blocks_rev = inner.blocks_rev.wrapping_add(1).max(1);
+    }
+
     fn set_layout(&self, layout: Value) {
         {
             let mut inner = self.inner.lock().unwrap();
@@ -234,6 +241,7 @@ impl Client {
                 history: VecDeque::new(),
                 workspaces_rev: 1,
                 history_rev: 1,
+                blocks_rev: 1,
             }),
             listener: RwLock::new(None),
             slots: Mutex::new(HashMap::new()),
@@ -328,6 +336,11 @@ impl Client {
     /// Monotonic revision bumped whenever `history` appends a new event.
     pub fn history_rev(&self) -> u64 {
         self.shared.inner.lock().unwrap().history_rev
+    }
+
+    /// Monotonically bumped whenever the core emits a `block.*` event.
+    pub fn blocks_rev(&self) -> u64 {
+        self.shared.inner.lock().unwrap().blocks_rev
     }
 
     fn blocking<T>(&self, timeout: Duration, make: impl FnOnce(mpsc::Sender<Result<T>>) -> Cmd) -> Result<T> {
@@ -1931,6 +1944,9 @@ impl<'a> Session<'a> {
     fn events(&mut self, bytes: &[u8]) {
         let pushed = self.terminals.push(bytes);
         for (kind, terminal, data) in pushed.events {
+            if kind.starts_with("block.") {
+                self.shared.bump_blocks();
+            }
             self.shared.emit(Event::Core { kind, terminal, data });
         }
         if pushed.terminals {
@@ -2202,6 +2218,7 @@ mod tests {
                 history: VecDeque::new(),
                 workspaces_rev: 1,
                 history_rev: 1,
+                blocks_rev: 1,
             }),
             listener: RwLock::new(None),
             slots: Mutex::new(HashMap::new()),

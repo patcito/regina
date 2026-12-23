@@ -4,6 +4,7 @@
 pub mod activity;
 pub mod agent_theme;
 pub mod api;
+pub mod blocks;
 pub mod commands;
 pub mod config;
 pub mod conn;

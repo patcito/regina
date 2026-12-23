@@ -101,7 +101,7 @@ pub type Tap = Box<dyn Fn(&str, Option<&str>, &Value) + Send + Sync>;
 #[derive(Default)]
 pub struct Events {
     inner: Mutex<(u64, Vec<Weak<Sub>>)>,
-    tap: std::sync::OnceLock<Tap>,
+    taps: Mutex<Vec<Arc<Tap>>>,
 }
 
 pub fn event_line(seq: u64, ty: &str, terminal: Option<&str>, data: &Value) -> Value {
@@ -117,14 +117,15 @@ impl Events {
         self.inner.lock().unwrap().0
     }
 
-    /// Sets the in-process observer (once).
+    /// Sets / registers an in-process observer.
     pub fn set_tap(&self, tap: Tap) {
-        let _ = self.tap.set(tap);
+        self.taps.lock().unwrap().push(Arc::new(tap));
     }
 
     /// Emits one event to every subscriber it concerns.
     pub fn emit(&self, ty: &str, terminal: Option<&str>, subject: Subject, data: Value, record: Option<&Value>) {
-        if let Some(tap) = self.tap.get() {
+        let taps: Vec<Arc<Tap>> = self.taps.lock().unwrap().clone();
+        for tap in &taps {
             tap(ty, terminal, &data);
         }
         let mut g = self.inner.lock().unwrap();

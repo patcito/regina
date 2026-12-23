@@ -2,6 +2,7 @@
 //! holder sees on a wire lives here, so it can be tested without processes.
 //! The contract is docs/rewrite/COMPAT.md.
 
+pub mod blocks;
 pub mod direct;
 pub mod frame;
 pub mod holder;
@@ -41,6 +42,7 @@ pub const FEATURES: &[&str] = &[
     "size_policy",
     "terminal_paths",
     "file_list",
+    "blocks",
 ];
 
 /// The OpenRPC document `rpc.discover` serves (the API baseline of 0.1.39,
@@ -82,8 +84,8 @@ mod tests {
     fn openrpc_lists_the_51_methods_and_the_added_ones() {
         let m = super::methods();
         // 0.1.39's 51, server.import_previous (0.1.40), terminal.notify (0.1.41), project.icon, agent.theme
-        // the eight telegram.* methods, terminal.command, terminal.paths and file.list.
-        assert_eq!(m.len(), 66);
+        // the eight telegram.* methods, terminal.command, terminal.paths, file.list, and the 16 block.* methods.
+        assert_eq!(m.len(), 82);
         assert!(m.contains(&"terminal.command".to_string()));
         for t in ["status", "general.set", "link.get", "link.set", "link.clear", "link.mute", "link.approve", "link.test"] {
             assert!(m.contains(&format!("telegram.{t}")), "telegram.{t}");
@@ -102,22 +104,22 @@ mod tests {
     #[test]
     fn project_icon_is_a_feature_added_at_the_end() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "project_icon"), Some(f.len() - 8));
-        assert_eq!(f.iter().position(|x| *x == "forward_loopback_host"), Some(f.len() - 9));
+        assert_eq!(f.iter().position(|x| *x == "project_icon"), Some(f.len() - 9));
+        assert_eq!(f.iter().position(|x| *x == "forward_loopback_host"), Some(f.len() - 10));
     }
 
     /// agent.theme is announced by `agent_theme`, after project_icon (the same rules).
     #[test]
     fn agent_theme_comes_after_project_icon() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "agent_theme"), Some(f.len() - 7));
+        assert_eq!(f.iter().position(|x| *x == "agent_theme"), Some(f.len() - 8));
     }
 
     /// The telegram.* methods are announced by `telegram_bridge`, after agent_theme (the same rules).
     #[test]
     fn telegram_bridge_follows_agent_theme() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "telegram_bridge"), Some(f.len() - 6));
+        assert_eq!(f.iter().position(|x| *x == "telegram_bridge"), Some(f.len() - 7));
     }
 
     /// terminal.command and `terminal.wait {until: "command"}` are announced by
@@ -125,7 +127,7 @@ mod tests {
     #[test]
     fn wait_command_follows_telegram_bridge() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "wait_command"), Some(f.len() - 5));
+        assert_eq!(f.iter().position(|x| *x == "wait_command"), Some(f.len() - 6));
     }
 
     /// Saved forwards (`forward.add {persist}`, forward states) are announced by
@@ -133,7 +135,7 @@ mod tests {
     #[test]
     fn forward_persist_follows_wait_command() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "forward_persist"), Some(f.len() - 4));
+        assert_eq!(f.iter().position(|x| *x == "forward_persist"), Some(f.len() - 5));
     }
 
     /// The viewer size policy (W7a) is announced by `size_policy`: an
@@ -141,23 +143,49 @@ mod tests {
     #[test]
     fn size_policy_follows_forward_persist() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "size_policy"), Some(f.len() - 3));
+        assert_eq!(f.iter().position(|x| *x == "size_policy"), Some(f.len() - 4));
     }
 
     /// terminal.paths is announced by `terminal_paths`, after size_policy (the same rules).
     #[test]
     fn terminal_paths_follows_size_policy() {
         let f = super::FEATURES;
-        assert_eq!(f.iter().position(|x| *x == "terminal_paths"), Some(f.len() - 2));
+        assert_eq!(f.iter().position(|x| *x == "terminal_paths"), Some(f.len() - 3));
         assert!(super::methods().contains(&"terminal.paths".to_string()));
     }
 
-    /// file.list is announced by `file_list`, the newest: the phone's file browser asks only a core
-    /// that lists it, and one that does not know it ignores it.
+    /// file.list is announced by `file_list`, after terminal_paths.
     #[test]
-    fn file_list_is_the_newest_feature() {
-        assert_eq!(super::FEATURES.last(), Some(&"file_list"));
+    fn file_list_follows_terminal_paths() {
+        let f = super::FEATURES;
+        assert_eq!(f.iter().position(|x| *x == "file_list"), Some(f.len() - 2));
         assert!(super::methods().contains(&"file.list".to_string()));
+    }
+
+    /// Custom blocks (`block.*`) are announced by `blocks`, the newest feature.
+    #[test]
+    fn blocks_is_the_newest_feature() {
+        assert_eq!(super::FEATURES.last(), Some(&"blocks"));
+        for name in [
+            "block.register",
+            "block.unregister",
+            "block.types",
+            "block.list",
+            "block.new",
+            "block.get",
+            "block.draw",
+            "block.render",
+            "block.key",
+            "block.input",
+            "block.action",
+            "block.call",
+            "block.paradigm",
+            "block.reload",
+            "block.close",
+            "block.server_info",
+        ] {
+            assert!(super::methods().contains(&name.to_string()), "missing {name}");
+        }
     }
 
     /// Every parser of client- or peer-supplied bytes, fed noise (raw bytes,

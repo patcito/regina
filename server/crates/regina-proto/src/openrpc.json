@@ -9127,6 +9127,160 @@
           "$ref": "#/components/schemas/CommandResult"
         }
       }
+    },
+    {
+      "name": "block.register",
+      "description": "Register a loopback JSON-over-HTTP custom block provider.",
+      "paramStructure": "by-name",
+      "params": [
+        { "name": "url", "required": true, "schema": { "type": "string" } }
+      ],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.unregister",
+      "description": "Unregister a custom block provider.",
+      "paramStructure": "by-name",
+      "params": [
+        { "name": "url", "required": true, "schema": { "type": "string" } }
+      ],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.types",
+      "description": "List all registered custom block types.",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.list",
+      "description": "List all open custom block instances.",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.new",
+      "description": "Create a new custom block instance.",
+      "paramStructure": "by-name",
+      "params": [
+        { "name": "type", "required": true, "schema": { "type": "string" } },
+        { "name": "paradigm", "required": false, "schema": { "type": ["string", "null"] } },
+        { "name": "title", "required": false, "schema": { "type": ["string", "null"] } },
+        { "name": "params", "required": false, "schema": { "type": ["object", "null"] } }
+      ],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.get",
+      "description": "Get details of a single custom block instance.",
+      "paramStructure": "by-name",
+      "params": [
+        { "name": "id", "required": true, "schema": { "type": "string" } }
+      ],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.draw",
+      "description": "Request a TUI frame from a custom block instance.",
+      "paramStructure": "by-name",
+      "params": [
+        { "name": "id", "required": true, "schema": { "type": "string" } },
+        { "name": "cols", "required": false, "schema": { "type": ["integer", "null"] } },
+        { "name": "rows", "required": false, "schema": { "type": ["integer", "null"] } }
+      ],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.render",
+      "description": "Request a structured GUI view tree from a custom block instance.",
+      "paramStructure": "by-name",
+      "params": [
+        { "name": "id", "required": true, "schema": { "type": "string" } },
+        { "name": "width", "required": false, "schema": { "type": ["integer", "null"] } },
+        { "name": "height", "required": false, "schema": { "type": ["integer", "null"] } }
+      ],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.key",
+      "description": "Dispatch a keyboard event to a custom block instance.",
+      "paramStructure": "by-name",
+      "params": [
+        { "name": "id", "required": true, "schema": { "type": "string" } },
+        { "name": "key", "required": true, "schema": { "type": "string" } },
+        { "name": "modifiers", "required": false, "schema": { "type": ["array", "null"] } },
+        { "name": "text", "required": false, "schema": { "type": ["string", "null"] } }
+      ],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.input",
+      "description": "Dispatch text input to a custom block instance.",
+      "paramStructure": "by-name",
+      "params": [
+        { "name": "id", "required": true, "schema": { "type": "string" } },
+        { "name": "text", "required": true, "schema": { "type": "string" } }
+      ],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.action",
+      "description": "Dispatch a GUI action to a custom block instance.",
+      "paramStructure": "by-name",
+      "params": [
+        { "name": "id", "required": true, "schema": { "type": "string" } },
+        { "name": "action", "required": true, "schema": { "type": "string" } },
+        { "name": "payload", "required": false }
+      ],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.call",
+      "description": "Invoke a custom method on a custom block instance.",
+      "paramStructure": "by-name",
+      "params": [
+        { "name": "id", "required": true, "schema": { "type": "string" } },
+        { "name": "method", "required": true, "schema": { "type": "string" } },
+        { "name": "params", "required": false }
+      ],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.paradigm",
+      "description": "Switch a custom block instance between TUI and GUI paradigms.",
+      "paramStructure": "by-name",
+      "params": [
+        { "name": "id", "required": true, "schema": { "type": "string" } },
+        { "name": "paradigm", "required": true, "schema": { "type": "string" } }
+      ],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.reload",
+      "description": "Hot-reload one or all custom block providers while preserving instance state.",
+      "paramStructure": "by-name",
+      "params": [
+        { "name": "url", "required": false, "schema": { "type": ["string", "null"] } }
+      ],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.close",
+      "description": "Destroy and remove a custom block instance.",
+      "paramStructure": "by-name",
+      "params": [
+        { "name": "id", "required": true, "schema": { "type": "string" } }
+      ],
+      "result": { "name": "result", "schema": { "type": "object" } }
+    },
+    {
+      "name": "block.server_info",
+      "description": "Return the loopback HTTP callback URL and token for local block plugins.",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": { "name": "result", "schema": { "type": "object" } }
     }
   ],
   "openrpc": "1.3.2"

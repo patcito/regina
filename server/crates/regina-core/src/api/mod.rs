@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod agent_theme;
+pub mod blocks;
 pub mod files;
 pub mod listing;
 pub mod paths;
@@ -89,6 +90,7 @@ pub fn cancel(conn: &Conn, id: &Value) {
 const READ_ONLY: &[&str] = &[
     "hello", "server.status", "templates.list", "terminal.list", "terminal.get", "terminal.read", "terminal.attach",
     "terminal.wait", "doc.get", "events.subscribe", "machine.list", "rpc.discover",
+    "block.types", "block.list", "block.get", "block.draw", "block.render",
 ];
 
 pub async fn dispatch(ctx: &Ctx, method: &str, params: Value) -> RpcResult {
@@ -158,6 +160,22 @@ pub async fn dispatch(ctx: &Ctx, method: &str, params: Value) -> RpcResult {
         "file.edit" => files::edit(ctx, p).await,
         "file.copy" => files::copy(ctx, p).await,
         "file.list" => listing::list(ctx, p).await,
+        "block.register" => blocks::register(ctx, p).await,
+        "block.unregister" => blocks::unregister(ctx, p).await,
+        "block.types" => blocks::types(ctx).await,
+        "block.list" => blocks::list(ctx).await,
+        "block.new" => blocks::new_block(ctx, p).await,
+        "block.get" => blocks::get(ctx, p).await,
+        "block.draw" => blocks::draw(ctx, p).await,
+        "block.render" => blocks::render(ctx, p).await,
+        "block.key" => blocks::key(ctx, p).await,
+        "block.input" => blocks::input(ctx, p).await,
+        "block.action" => blocks::action(ctx, p).await,
+        "block.call" => blocks::call(ctx, p).await,
+        "block.paradigm" => blocks::paradigm(ctx, p).await,
+        "block.reload" => blocks::reload(ctx, p).await,
+        "block.close" => blocks::close(ctx, p).await,
+        "block.server_info" => blocks::server_info(ctx).await,
         "doc.get" => files::doc_get(ctx, p).await,
         "doc.set" => files::doc_set(ctx, p).await,
         "events.subscribe" => server::subscribe(ctx, p).await,

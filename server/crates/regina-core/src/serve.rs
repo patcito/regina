@@ -121,6 +121,7 @@ async fn run(paths: Paths, cfg: Config, cfg_err: Option<regina_proto::RpcError>,
     crate::direct::start(&core).await;
     crate::machines::start(&core);
     crate::telegram::start(&core);
+    crate::blocks::start(&core);
     linger_watch(&core);
     // Accept loop.
     let c2 = core.clone();

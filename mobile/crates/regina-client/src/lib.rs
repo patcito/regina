@@ -14,6 +14,7 @@
 //! - The wire format is regina-core's (`shared/regina-wire`, docs/rewrite/COMPAT.md).
 //! - [`pairing`] reads the core's `pair` codes (address, pin, token).
 
+pub mod blocks;
 mod client;
 mod conn;
 pub mod exec;

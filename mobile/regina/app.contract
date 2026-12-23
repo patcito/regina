@@ -57,6 +57,7 @@ routes nav
     keys "/keys"
     goto "/goto"
     files "/files"
+    blocks "/blocks"
     media "/media"
 
 shape Time
@@ -712,6 +713,78 @@ shape Reply
   code: string
   id: string
 
+shape BlockTypeRow
+  blockType: string
+  title: string
+  description: string
+  runtime: string
+  paradigms: string
+  defaultParadigm: string
+
+shape BlockPaneRow
+  id: string
+  blockType: string
+  title: string
+  paradigm: string
+  canToggle: bool
+  online: bool
+
+shape BlockTuiLine
+  n: number
+  text: string
+  bold: bool
+  dim: bool
+  inverse: bool
+
+shape BlockGuiAction
+  id: string
+  label: string
+  action: string
+  variant: string
+  disabled: bool
+
+shape BlockGuiCrumb
+  label: string
+  path: string
+  action: string
+
+shape BlockGuiRow
+  id: string
+  name: string
+  size: string
+  modified: string
+  kind: string
+  selected: bool
+
+shape BlocksView
+  ready: bool
+  loading: bool
+  error: string
+  hostId: string
+  activeId: string
+  activeTitle: string
+  activeType: string
+  paradigm: string
+  canToggle: bool
+  types: BlockTypeRow[]
+  panes: BlockPaneRow[]
+  tuiLines: BlockTuiLine[]
+  tuiPromptLabel: string
+  tuiPromptValue: string
+  tuiStatus: string
+  guiTitle: string
+  guiSubtitle: string
+  guiToolbar: BlockGuiAction[]
+  guiCrumbs: BlockGuiCrumb[]
+  guiSearch: string
+  guiSearchPlaceholder: string
+  guiRows: BlockGuiRow[]
+  guiPreviewTitle: string
+  guiPreviewLang: string
+  guiPreviewContent: string
+  guiPreviewEmpty: string
+  guiStatus: string
+
 // The file browser (data/src/files.rs, docs/file-manager.md): a folder of the machine a terminal runs on, a page at a
 // time, and a file of it in the viewer.
 shape FileEntry
@@ -1082,6 +1155,12 @@ component Regina
   state filesAim = ""
   state filesAimDir = false
   state filesAimFile = false
+  // Custom blocks (docs/blocks.md): host, active block id, generation, and input buffers.
+  state blocksHost = ""
+  state blocksActive = ""
+  state blocksGen = 0
+  state blocksInput = ""
+  state blocksSearch = ""
   // Embedded full-screen media viewer (images with pinch-to-zoom, inline video playback).
   state mediaKey = ""
   state mediaPath = ""
@@ -1214,6 +1293,7 @@ component Regina
   // The file browser's folder and the file in its viewer (docs/file-manager.md), asked for only while it is open.
   resource fl = fileList(filesKey, filesDir, filesPages, filesGen, now, demoMode) when filesKey != "" and filesDir != "" as shape FileList else empty()
   resource fv = fileView(filesKey, filesView, filesWant, filesGen, now, demoMode) when filesKey != "" and filesView != "" as shape FileView else empty()
+  resource blk = blocksState(blocksHost, blocksActive, blocksGen, now, demoMode) when top(nav).name == "blocks" as shape BlocksView else empty()
   resource mv = fileView(mediaKey, mediaPath, 262144, mediaGen, now, demoMode) when mediaKey != "" and mediaPath != "" as shape FileView else empty()
   resource paneFrames = paneFrames(paneKeys, now, themeNow, themeScopes, themeBgs) when split as shape PaneFrame[] else empty() transient
   resource machPick = machines(machFor, now, demoMode) when machFor != "" as shape MachineList else empty(connected=false, listed=false, error="", note="", busy=false, rows=[]) transient
@@ -1291,6 +1371,7 @@ component Regina
   mutation paneSent as shape TermFrame queue refreshes paneFrames then afterPaneMsg
   mutation termSent as shape TermFrame queue refreshes tframe, term then afterTerm
   mutation filesDid as shape Reply then afterFilesDo
+  mutation blocksDid as shape Reply refreshes blk then afterBlocksDo
   mutation exported as shape Reply then afterExport
   mutation bgChecked as shape Reply then afterBg
   mutation bgPruned as shape Reply
@@ -2751,6 +2832,40 @@ component Regina
     nav = push(nav, "/switcher")
   action openConnect
     nav = push(nav, "/connect")
+  action openBlocks
+    blocksHost = home.activeHost
+    blocksGen = blocksGen + 1
+    nav = top(nav).name == "blocks" ? nav : push(nav, "/blocks")
+  action closeBlocks
+    nav = back(nav)
+  action afterBlocksDo
+    blocksGen = blocksGen + 1
+  action blockNew(blockType: string, paradigm: string)
+    send blocksDid = blocksDo("new", blocksHost, "", blockType, paradigm, demoMode)
+  action blockSelect(id: string)
+    blocksActive = id
+    send blocksDid = blocksDo("select", blocksHost, id, "", "", demoMode)
+  action blockClose(id: string)
+    send blocksDid = blocksDo("close", blocksHost, id, "", "", demoMode)
+  action blockToggleParadigm
+    if blk.activeId != ""
+      send blocksDid = blocksDo("toggle", blocksHost, blk.activeId, "", "", demoMode)
+  action blockKey(k: string)
+    if blk.activeId != ""
+      send blocksDid = blocksDo("key", blocksHost, blk.activeId, k, "", demoMode)
+  action blockSubmitInput
+    if blk.activeId != "" and blocksInput != ""
+      let txt = blocksInput
+      blocksInput = ""
+      send blocksDid = blocksDo("input", blocksHost, blk.activeId, txt, "", demoMode)
+  action blockAction(act: string, payload: string)
+    if blk.activeId != ""
+      send blocksDid = blocksDo("action", blocksHost, blk.activeId, act, payload, demoMode)
+  action blockFilter
+    if blk.activeId != ""
+      send blocksDid = blocksDo("action", blocksHost, blk.activeId, "search", blocksSearch, demoMode)
+  action blockReload
+    send blocksDid = blocksDo("reload", blocksHost, "", "", "", demoMode)
   action openTerminal(key: string)
     aimed = key
     paneFocus = ""
@@ -4220,6 +4335,8 @@ component Regina
               row align-items="center" gap=2 padding="4px 8px" flex-shrink=0 testId="side-footer"
                 button press=openSettings aria-label="Settings" appearance="none" width=28 height=28 border-radius=6 display="flex" align-items="center" justify-content="center" testId="open-settings"
                   image "symbol:settings" color=ui.muted width=16 height=16
+                button press=openBlocks aria-label="Custom Blocks" appearance="none" width=28 height=28 border-radius=6 display="flex" align-items="center" justify-content="center" testId="open-blocks"
+                  image "symbol:icon.folder" color=ui.muted width=16 height=16
                 column flex=1
                 button popovertarget="filter-menu" aria-label=(filtering ? "Filters On" : "Filter") appearance="none" width=28 height=28 border-radius=6 display="flex" align-items="center" justify-content="center" testId="open-filter"
                   image (filtering ? "symbol:icon.filter-on" : "symbol:filter") color=ui.muted width=16 height=16
@@ -4231,6 +4348,8 @@ component Regina
               footer display="flex" align-items="center" gap=16 padding="8px 16px"
                 button press=openSettings aria-label="Settings" buttonStyle="bordered" testId="open-settings"
                   image "symbol:settings"
+                button press=openBlocks aria-label="Custom Blocks" buttonStyle="bordered" testId="open-blocks"
+                  image "symbol:icon.folder"
                 column flex=1
                 button press=toggleSearch aria-label=(searching ? "Hide Search" : "Search") aria-pressed=searching testId="toggle-search"
                   image "symbol:search"
@@ -4563,6 +4682,103 @@ component Regina
                 row role="tablist" aria-label="Pages" gap=8 testId="page-dots"
                   for n in range(pageCount) key=n
                     button role="tab" aria-selected=(n == switcherPage) press=toPage(n) aria-label=`Page ${n + 1} of ${pageCount}` appearance="none" width=8 height=8 border-radius=4 background-color=(n == switcherPage ? ui.fg : ui.faint) testId=`page-${n}`
+        if e.name == "blocks"
+          // Custom Blocks (docs/blocks.md): external TypeScript and Lua block plugins rendered in TUI or GUI paradigm.
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg testId="route-blocks"
+            header display="flex" align-items="center" gap=8 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))" border-bottom-width=1 border-bottom-style="solid" border-bottom-color=ui.border
+              button press=closeBlocks aria-label="Close Blocks" appearance="none" width=36 height=36 border-radius=18 background-color=ui.fill display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="blocks-close"
+                image "symbol:back" color=ui.fg
+              column flex=1 min-width=0 gap=1
+                text (blk.activeTitle != "" ? blk.activeTitle : "Custom Blocks") role="heading" aria-level=1 font="-exact-headline" color=ui.fg line-clamp=1 testId="blocks-title"
+                text (blk.activeType != "" ? `${blk.activeType} · ${blk.paradigm}` : "TypeScript & Lua block plugins") font="-exact-caption1" color=ui.muted line-clamp=1 testId="blocks-subtitle"
+              if blk.canToggle
+                button press=blockToggleParadigm buttonStyle="bordered" testId="blocks-toggle-paradigm"
+                  text (blk.paradigm == "gui" ? "Switch to TUI" : "Switch to GUI")
+              button press=blockReload buttonStyle="bordered" testId="blocks-reload"
+                text "Reload"
+            // Block picker (registered types) + open block tabs
+            scroll overflow-x="auto" overflow-y="hidden" flex-shrink=0 scrollbar-width="none" border-bottom-width=1 border-bottom-style="solid" border-bottom-color=ui.border testId="blocks-bar"
+              row gap=6 align-items="center" padding="6px 12px"
+                for p in blk.panes key=p.id
+                  row gap=4 align-items="center" padding="4px 8px" border-radius=8 background-color=(p.id == blk.activeId ? ui.fill : "transparent") border-width=1 border-style="solid" border-color=ui.border
+                    button press=blockSelect(p.id) appearance="none" testId=`block-tab-${p.id}`
+                      text `${p.title} (${p.paradigm})` font="-exact-caption1" font-weight=(p.id == blk.activeId ? 600 : 400) color=ui.fg white-space="nowrap"
+                    button press=blockClose(p.id) aria-label=`Close ${p.title}` appearance="none" testId=`block-close-${p.id}`
+                      text "×" font="-exact-caption1" color=ui.muted
+                for t in blk.types key=t.blockType
+                  button press=blockNew(t.blockType, t.defaultParadigm) buttonStyle="bordered" testId=`block-new-${t.blockType}`
+                    text `+ ${t.title}` white-space="nowrap"
+            if blk.error != ""
+              column flex=1 min-height=0 align-items="center" justify-content="center" padding=24 testId="blocks-error"
+                EmptyState(symbol="symbol:alert", title="Blocks Unavailable", message=blk.error)
+            else if blk.activeId == ""
+              column flex=1 min-height=0 align-items="center" justify-content="center" padding=24 testId="blocks-empty"
+                EmptyState(symbol="symbol:layers", title="No Open Blocks", message="Choose a block type above to open a TUI or GUI block.")
+            else if blk.paradigm == "tui"
+              // TUI paradigm renderer (styled monospace frame + inline prompt + keyboard controls, no PTY)
+              column flex=1 min-height=0 background-color=ui.raised testId="blocks-tui-view"
+                scroll flex=1 min-height=0 padding=12
+                  column gap=2
+                    for l in blk.tuiLines key=l.n
+                      text l.text font-family="ui-monospace, monospace" font-size=12.5 line-height=1.4 white-space="pre" font-weight=(l.bold ? 700 : 400) color=(l.inverse ? ui.bg : (l.dim ? ui.muted : ui.fg)) background-color=(l.inverse ? ui.fg : "transparent") testId=`block-tui-line-${l.n}`
+                if blk.tuiPromptLabel != ""
+                  row gap=8 align-items="center" padding="6px 12px" border-top-width=1 border-top-style="solid" border-top-color=ui.border testId="blocks-tui-prompt"
+                    text blk.tuiPromptLabel font="-exact-caption1" font-weight=600 color=ui.fg
+                    text blk.tuiPromptValue font-family="ui-monospace, monospace" font-size=12 color=ui.fg
+                row gap=6 align-items="center" padding="6px 12px" border-top-width=1 border-top-style="solid" border-top-color=ui.border testId="blocks-tui-controls"
+                  button press=blockKey("k") buttonStyle="bordered" testId="block-key-up"
+                    text "Up"
+                  button press=blockKey("j") buttonStyle="bordered" testId="block-key-down"
+                    text "Down"
+                  button press=blockKey("Enter") buttonStyle="bordered" testId="block-key-enter"
+                    text "Open"
+                  button press=blockKey("Backspace") buttonStyle="bordered" testId="block-key-back"
+                    text "Parent"
+                  button press=blockKey(".") buttonStyle="bordered" testId="block-key-hidden"
+                    text "Hidden"
+                  input value=blocksInput placeholder="Send input or key..." flex=1 submit=blockSubmitInput testId="block-tui-input"
+                  button press=blockSubmitInput buttonStyle="filled" testId="block-tui-send"
+                    text "Send"
+                if blk.tuiStatus != ""
+                  row padding="4px 12px" background-color=ui.fill testId="blocks-tui-status"
+                    text blk.tuiStatus font-family="ui-monospace, monospace" font-size=11 color=ui.muted line-clamp=1
+            else
+              // GUI paradigm renderer (toolbar, breadcrumbs, search, split file table + live code preview)
+              column flex=1 min-height=0 testId="blocks-gui-view"
+                row gap=8 align-items="center" padding="6px 12px" border-bottom-width=1 border-bottom-style="solid" border-bottom-color=ui.border testId="blocks-gui-toolbar"
+                  for a in blk.guiToolbar key=a.id
+                    button press=blockAction(a.action, "") buttonStyle=(a.variant == "primary" ? "filled" : "bordered") disabled=a.disabled testId=`block-gui-act-${a.id}`
+                      text a.label
+                  input value=blocksSearch placeholder=(blk.guiSearchPlaceholder != "" ? blk.guiSearchPlaceholder : "Filter...") flex=1 submit=blockFilter testId="blocks-gui-search"
+                scroll overflow-x="auto" overflow-y="hidden" flex-shrink=0 scrollbar-width="none" border-bottom-width=1 border-bottom-style="solid" border-bottom-color=ui.border testId="blocks-gui-crumbs"
+                  row gap=4 align-items="center" padding="4px 12px"
+                    for c in blk.guiCrumbs key=c.path
+                      button press=blockAction(c.action, c.path) appearance="none" padding="2px 6px" border-radius=6 testId=`block-gui-crumb-${c.path}`
+                        text c.label font="-exact-caption1" color=ui.fg white-space="nowrap"
+                row flex=1 min-height=0 testId="blocks-gui-split"
+                  scroll flex=1 min-height=0 border-right-width=1 border-right-style="solid" border-right-color=ui.border testId="blocks-gui-table"
+                    column
+                      for r in blk.guiRows key=r.id
+                        button press=blockAction(r.kind == "dir" ? "activate" : "select", r.id) appearance="none" display="flex" padding="8px 12px" background-color=(r.selected ? ui.fill : "transparent") border-bottom-width=1 border-bottom-style="solid" border-bottom-color=ui.border testId=`block-gui-row-${r.name}`
+                          row flex=1 gap=8 align-items="center" min-width=0
+                            text (r.kind == "dir" ? "[DIR]" : "FILE") font-family="ui-monospace, monospace" font-size=11 color=ui.muted flex-shrink=0
+                            text r.name font="-exact-subheadline" font-weight=(r.kind == "dir" ? 600 : 400) color=ui.fg flex=1 line-clamp=1 text-align="left"
+                            text r.size font="-exact-caption1" color=ui.muted flex-shrink=0
+                            text r.modified font="-exact-caption1" color=ui.muted flex-shrink=0
+                  scroll flex=1 min-height=0 padding=12 background-color=ui.raised testId="blocks-gui-preview"
+                    column gap=6
+                      if blk.guiPreviewTitle != ""
+                        row gap=8 align-items="center"
+                          text blk.guiPreviewTitle font="-exact-headline" color=ui.fg
+                          if blk.guiPreviewLang != ""
+                            text blk.guiPreviewLang font="-exact-caption1" color=ui.muted
+                      if blk.guiPreviewContent != ""
+                        text blk.guiPreviewContent font-family="ui-monospace, monospace" font-size=12 line-height=1.4 white-space="pre-wrap" color=ui.fg user-select="text" testId="blocks-gui-preview-code"
+                      else
+                        text (blk.guiPreviewEmpty != "" ? blk.guiPreviewEmpty : "Select a file to preview.") font="-exact-footnote" color=ui.muted
+                if blk.guiStatus != ""
+                  row padding="4px 12px" border-top-width=1 border-top-style="solid" border-top-color=ui.border testId="blocks-gui-status"
+                    text blk.guiStatus font="-exact-caption1" color=ui.muted
         if e.name == "files"
           // The file browser (docs/file-manager.md): the folders and files of the machine the terminal runs on, as its
           // core's user sees them. Back closes the viewer, else goes up a folder; Close leaves. A long press on an entry

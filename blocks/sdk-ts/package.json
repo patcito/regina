@@ -1,0 +1,12 @@
+{
+  "name": "@regina/blocks-sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "TypeScript SDK and JSON-over-HTTP runner for Regina Custom Blocks",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  }
+}
