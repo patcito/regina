@@ -4707,7 +4707,7 @@ component Regina
                       text "×" font="-exact-caption1" color=ui.muted
                 for t in blk.types key=t.blockType
                   button press=blockNew(t.blockType, t.defaultParadigm) buttonStyle="bordered" testId=`block-new-${t.blockType}`
-                    text `+ ${t.title}` font="-exact-caption1" white-space="nowrap"
+                    text `+ ${t.title}` white-space="nowrap"
             if blk.error != ""
               column flex=1 min-height=0 align-items="center" justify-content="center" padding=24 testId="blocks-error"
                 EmptyState(symbol="symbol:alert", title="Blocks Unavailable", message=blk.error)
@@ -4748,7 +4748,7 @@ component Regina
                 row gap=8 align-items="center" padding="6px 12px" border-bottom-width=1 border-bottom-style="solid" border-bottom-color=ui.border testId="blocks-gui-toolbar"
                   for a in blk.guiToolbar key=a.id
                     button press=blockAction(a.action, "") buttonStyle=(a.variant == "primary" ? "filled" : "bordered") disabled=a.disabled testId=`block-gui-act-${a.id}`
-                      text a.label font="-exact-caption1"
+                      text a.label
                   input value=blocksSearch placeholder=(blk.guiSearchPlaceholder != "" ? blk.guiSearchPlaceholder : "Filter...") flex=1 submit=blockFilter testId="blocks-gui-search"
                 scroll overflow-x="auto" overflow-y="hidden" flex-shrink=0 scrollbar-width="none" border-bottom-width=1 border-bottom-style="solid" border-bottom-color=ui.border testId="blocks-gui-crumbs"
                   row gap=4 align-items="center" padding="4px 12px"
