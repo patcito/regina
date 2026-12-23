@@ -218,7 +218,11 @@ pub async fn start_bridge(core: Arc<Core>) -> Option<(String, String)> {
             let c = core.clone();
             let t = tok.clone();
             tokio::spawn(async move {
-                let _ = handle_bridge_conn(c, &t, stream).await;
+                let _ = tokio::time::timeout(
+                    DEFAULT_TIMEOUT,
+                    handle_bridge_conn(c, &t, stream),
+                )
+                .await;
             });
         }
     });

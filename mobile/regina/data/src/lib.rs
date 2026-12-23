@@ -58,6 +58,7 @@ mod tray;
 mod setup;
 mod opener;
 mod files;
+mod blocks;
 mod links_log;
 
 #[allow(dead_code, clippy::all)]
@@ -1220,6 +1221,7 @@ fn placeholder(source: &str) -> Option<Value> {
         "paneLayout" => empty_pane_layout().to_value(),
         "fileList" => files::empty_list("", ""),
         "fileView" => files::empty_view(),
+        "blocksState" => blocks::empty_view(),
         "paneFrames" | "gotoList" => Value::list(vec![]),
         "worktreeView" => empty_worktree().to_value(),
         _ => return None,
@@ -1436,6 +1438,27 @@ impl Regina {
                 core.set_demo(flag(args, 3));
                 let (op, key, path) = (text(args, 0), text(args, 1), text(args, 2));
                 return Ok(Answer::Now(self.files_do(&op, &key, &path)));
+            }
+            // Custom blocks (docs/blocks.md): (hostId, activeId, gen, now, demoMode).
+            "blocksState" => {
+                core.set_demo(flag(args, 4));
+                core.tick(number(args, 3));
+                blocks::state(core, &text(args, 0), &text(args, 1))
+            }
+            // Custom blocks mutations: (op, hostId, blockId, arg1, arg2, demoMode).
+            "blocksDo" => {
+                core.set_demo(flag(args, 5));
+                match blocks::dispatch(
+                    core,
+                    &text(args, 0),
+                    &text(args, 1),
+                    &text(args, 2),
+                    &text(args, 3),
+                    &text(args, 4),
+                ) {
+                    Ok(code) => ok(code),
+                    Err(e) => refused(e),
+                }
             }
             "telegramRefresh" => {
                 core.set_demo(flag(args, 1));
@@ -3366,6 +3389,7 @@ fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
         "telegramLive" => Some(number(args, 0)),
         "terminal" | "switcher" | "overview" | "tabPicture" | "paneLayout" | "paneFrames" | "gotoList" => Some(number(args, 1)),
         "fileList" | "fileView" => Some(number(args, 4)),
+        "blocksState" => Some(number(args, 3)),
         _ => None,
     }
 }

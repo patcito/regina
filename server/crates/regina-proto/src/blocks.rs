@@ -151,7 +151,8 @@ pub fn parse_loopback_url(url: &str) -> Option<(String, u16, String)> {
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
-    (loopback && port != 0).then(|| (host, port, prefix.to_string()))
+    let clean_prefix = !prefix.bytes().any(|b| b <= 0x20 || b == 0x7f);
+    (loopback && port != 0 && clean_prefix).then(|| (host, port, prefix.to_string()))
 }
 
 // ------------------------------------------------------------------ TUI Frame
@@ -533,6 +534,9 @@ mod tests {
         assert_eq!(parse_loopback_url("http://192.168.1.5:8080"), None);
         assert_eq!(parse_loopback_url("https://127.0.0.1:8080"), None);
         assert_eq!(parse_loopback_url("http://127.0.0.1:0"), None);
+        assert_eq!(parse_loopback_url("http://127.0.0.1:8080/ok\r\nX-Injected: 1"), None);
+        assert_eq!(parse_loopback_url("http://127.0.0.1:8080/bad path"), None);
+        assert_eq!(parse_loopback_url("http://127.0.0.1:8080/bad\x00path"), None);
     }
 
     #[test]

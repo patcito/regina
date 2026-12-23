@@ -45,7 +45,7 @@ end
 
 local function list_dir(cwd, show_hidden, filter)
   local flag = show_hidden and "-Ap" or "-p"
-  local cmd = "ls -1 " .. flag .. " " .. shell_quote(cwd) .. " 2>/dev/null"
+  local cmd = "ls -1 " .. flag .. " -- " .. shell_quote(cwd) .. " 2>/dev/null"
   local pipe = io.popen(cmd, "r")
   if not pipe then return {} end
   local dirs, files = {}, {}
