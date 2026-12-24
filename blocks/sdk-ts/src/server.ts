@@ -40,7 +40,10 @@ export interface BlockServerOptions {
   name?: string;
   version?: string;
   port?: number;
+  /** Bind interface address (defaults to REGINA_BLOCK_HOST or "127.0.0.1"). */
   host?: string;
+  /** Hostname/IP advertised in `url` (defaults to REGINA_BLOCK_ADVERTISE_HOST, or "127.0.0.1" when bound to "0.0.0.0"). */
+  advertiseHost?: string;
   blocks: BlockDefinition<any>[];
   /** Optional hot-reload callback returning refreshed BlockDefinitions. */
   onReload?: () => Promise<BlockDefinition<any>[]> | BlockDefinition<any>[];
@@ -48,10 +51,22 @@ export interface BlockServerOptions {
 
 export interface RunningBlockServer {
   readonly url: string;
+  readonly host: string;
   readonly port: number;
   readonly server: http.Server;
   close(): Promise<void>;
   getManifest(): ProviderManifest;
+}
+
+/**
+ * Format a connectable HTTP URL for a bound block server.
+ * Wildcard bind hosts (`0.0.0.0`, `::`) advertise loopback (`127.0.0.1`, `[::1]`)
+ * unless an explicit `advertiseHost` is provided.
+ */
+export function formatBlockUrl(bindHost: string, port: number, advertiseHost?: string): string {
+  const raw = (advertiseHost?.trim() || (bindHost === "0.0.0.0" ? "127.0.0.1" : bindHost === "::" ? "::1" : bindHost));
+  const formatted = raw.includes(":") && !raw.startsWith("[") ? `[${raw}]` : raw;
+  return `http://${formatted}:${port}`;
 }
 
 function buildManifest(
@@ -168,7 +183,8 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
  * TypeScript `BlockDefinition`s.
  */
 export async function createBlockServer(options: BlockServerOptions): Promise<RunningBlockServer> {
-  const host = options.host ?? "127.0.0.1";
+  const host = options.host?.trim() || process.env.REGINA_BLOCK_HOST?.trim() || "127.0.0.1";
+  const advertiseHost = options.advertiseHost?.trim() || process.env.REGINA_BLOCK_ADVERTISE_HOST?.trim() || undefined;
   const port = options.port ?? 0;
   const providerName = options.name ?? "regina-ts-blocks";
   const providerVersion = options.version ?? "0.1.0";
@@ -424,10 +440,12 @@ export async function createBlockServer(options: BlockServerOptions): Promise<Ru
     server.listen(port, host, () => resolve());
   });
   const addr = server.address() as AddressInfo;
-  const url = `http://${host}:${addr.port}`;
+  const boundHost = addr.address || host;
+  const url = formatBlockUrl(host, addr.port, advertiseHost);
 
   return {
     url,
+    host: boundHost,
     port: addr.port,
     server,
     getManifest() {

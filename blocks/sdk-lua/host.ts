@@ -24,11 +24,13 @@ export interface LuaBlockServerOptions {
   files: string[];
   port?: number;
   host?: string;
+  advertiseHost?: string;
   luaBin?: string;
 }
 
 export interface RunningLuaBlockServer {
   readonly url: string;
+  readonly host: string;
   readonly port: number;
   close(): Promise<void>;
 }
@@ -147,7 +149,8 @@ const ROUTE_TO_OP: Record<string, string> = {
 export async function createLuaBlockServer(
   options: LuaBlockServerOptions,
 ): Promise<RunningLuaBlockServer> {
-  const host = options.host ?? "127.0.0.1";
+  const host = options.host?.trim() || process.env.REGINA_BLOCK_HOST?.trim() || "127.0.0.1";
+  const advertiseHost = options.advertiseHost?.trim() || process.env.REGINA_BLOCK_ADVERTISE_HOST?.trim() || undefined;
   const port = options.port ?? 0;
   const vm = new LuaVmClient(detectLuaBin(options.luaBin), options.files);
 
@@ -184,10 +187,13 @@ export async function createLuaBlockServer(
     server.listen(port, host, () => resolve());
   });
   const addr = server.address() as AddressInfo;
-  const url = `http://${host}:${addr.port}`;
+  const adv = advertiseHost || (host === "0.0.0.0" ? "127.0.0.1" : host === "::" ? "::1" : host);
+  const formatted = adv.includes(":") && !adv.startsWith("[") ? `[${adv}]` : adv;
+  const url = `http://${formatted}:${addr.port}`;
 
   return {
     url,
+    host: addr.address || host,
     port: addr.port,
     close() {
       vm.close();
@@ -200,7 +206,9 @@ export async function createLuaBlockServer(
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  let port = 0;
+  let host = process.env.REGINA_BLOCK_HOST?.trim() || "127.0.0.1";
+  let advertiseHost = process.env.REGINA_BLOCK_ADVERTISE_HOST?.trim() || undefined;
+  let port = process.env.REGINA_BLOCK_PORT ? Number(process.env.REGINA_BLOCK_PORT) : 0;
   let shouldRegister = false;
   let luaBin: string | undefined;
   const files: string[] = [];
@@ -208,10 +216,16 @@ async function main(): Promise<void> {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--port" || a === "-p") port = Number(argv[++i] ?? 0);
+    else if (a.startsWith("--port=")) port = Number(a.slice("--port=".length));
+    else if (a === "--host" || a === "-H") host = argv[++i]?.trim() || host;
+    else if (a.startsWith("--host=")) host = a.slice("--host=".length).trim() || host;
+    else if (a === "--advertise-host" || a === "--public-host") advertiseHost = argv[++i]?.trim() || advertiseHost;
+    else if (a.startsWith("--advertise-host=")) advertiseHost = a.slice("--advertise-host=".length).trim() || advertiseHost;
+    else if (a.startsWith("--public-host=")) advertiseHost = a.slice("--public-host=".length).trim() || advertiseHost;
     else if (a === "--register") shouldRegister = true;
     else if (a === "--lua") luaBin = argv[++i];
     else if (a === "--help" || a === "-h") {
-      console.log("Usage: bun run blocks/sdk-lua/host.ts <block.lua ...> [--port 0] [--register]");
+      console.log("Usage: bun run blocks/sdk-lua/host.ts <block.lua ...> [--host 127.0.0.1] [--advertise-host <addr>] [--port 0] [--register]");
       process.exit(0);
     } else files.push(a);
   }
@@ -221,8 +235,8 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
-  const running = await createLuaBlockServer({ files, port, luaBin });
-  console.log(JSON.stringify({ event: "listening", url: running.url, runtime: "lua" }));
+  const running = await createLuaBlockServer({ files, host, advertiseHost, port, luaBin });
+  console.log(JSON.stringify({ event: "listening", host: running.host, port: running.port, url: running.url, runtime: "lua" }));
 
   if (shouldRegister) {
     const bridgeUrl = process.env.REGINA_BLOCK_API_URL;
