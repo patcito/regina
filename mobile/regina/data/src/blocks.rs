@@ -17,9 +17,11 @@ use serde_json::json;
 pub fn empty_view() -> Value {
     BlocksView {
         ready: false,
+        supported: true,
         loading: false,
         error: String::new(),
         host_id: String::new(),
+        host_name: String::new(),
         active_id: String::new(),
         active_title: String::new(),
         active_type: String::new(),
@@ -217,9 +219,11 @@ pub fn state(core: &mut AppCore, host_id: &str, active_id: &str) -> Value {
 
     BlocksView {
         ready: true,
+        supported: snap.supported,
         loading: snap.loading,
         error: snap.error,
         host_id: snap.host_id,
+        host_name: snap.host_name,
         active_id: active_id_out,
         active_title,
         active_type,

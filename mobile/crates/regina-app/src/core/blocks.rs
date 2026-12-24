@@ -66,6 +66,7 @@ impl Default for BlocksBook {
 #[derive(Clone, Debug)]
 pub struct BlocksSnapshot {
     pub host_id: String,
+    pub host_name: String,
     pub supported: bool,
     pub loading: bool,
     pub error: String,
@@ -73,26 +74,67 @@ pub struct BlocksSnapshot {
 }
 
 impl AppCore {
-    /// Resolve the host id to use for blocks (explicit host, else first connected host).
+    /// Whether `host`'s core is connected and advertises the `blocks` feature.
+    pub fn blocks_offered(&self, host: &str) -> bool {
+        self.backend().state(host).is_connected()
+            && self
+                .backend()
+                .server_info(host)
+                .is_some_and(|s| s.features.iter().any(|f| f == "blocks"))
+    }
+
+    /// Human-readable label for the computer `host_id` names.
+    pub fn block_host_label(&self, host_id: &str) -> String {
+        if let Some(h) = self.hosts.iter().find(|h| h.id == host_id) {
+            if !h.name.trim().is_empty() {
+                return h.name.clone();
+            }
+            if !h.local_socket.is_empty() {
+                return "This computer".into();
+            }
+        }
+        host_id.to_string()
+    }
+
+    /// Resolve the host id to use for blocks (explicit host, else first connected host, else first host).
     fn resolve_block_host(&self, host_id: &str) -> Option<HostId> {
         if !host_id.is_empty() {
             return Some(host_id.to_string());
         }
-        self.hosts.first().map(|h| h.id.clone())
+        self.hosts
+            .iter()
+            .find(|h| self.backend().state(&h.id).is_connected())
+            .or_else(|| self.hosts.first())
+            .map(|h| h.id.clone())
+    }
+
+    fn has_inflight_block_call(&self, host: &str, pred: impl Fn(&BlockCall) -> bool) -> bool {
+        self.blocks
+            .calls
+            .iter()
+            .any(|((h, _), c)| h == host && pred(c))
     }
 
     fn send_block_rpc(&mut self, host: &HostId, method: &str, params: Value, tag: BlockCall) -> Result<(), String> {
+        let host_name = self.block_host_label(host);
+        if !self.backend().state(host).is_connected() {
+            return Err(format!("{host_name} is not connected."));
+        }
+        if !self.blocks_offered(host) {
+            return Err(format!("{host_name} does not support custom blocks (update regina-core with `rgn update`)."));
+        }
         let token = self
             .backend_mut()
             .rpc(host, method, params.to_string())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{host_name}: {e}"))?;
         self.blocks.calls.insert((host.clone(), token), tag);
         Ok(())
     }
 
     /// Return the current custom blocks workspace for `host_id` (or Demo Mode).
     /// On live hosts, triggers periodic `block.types` / `block.list` and active
-    /// `block.draw` / `block.render` RPCs without blocking the UI thread.
+    /// `block.draw` / `block.render` RPCs without blocking the UI thread or
+    /// piling up duplicate in-flight requests.
     pub fn blocks_snapshot(&mut self, host_id: &str, active_id: &str) -> BlocksSnapshot {
         if self.demo {
             if !active_id.is_empty() && self.blocks.demo.panes.iter().any(|p| p.id == active_id) {
@@ -100,6 +142,7 @@ impl AppCore {
             }
             return BlocksSnapshot {
                 host_id: "demo".into(),
+                host_name: "Demo".into(),
                 supported: true,
                 loading: false,
                 error: String::new(),
@@ -110,12 +153,37 @@ impl AppCore {
         let Some(host) = self.resolve_block_host(host_id) else {
             return BlocksSnapshot {
                 host_id: String::new(),
+                host_name: String::new(),
                 supported: false,
                 loading: false,
                 error: "No host connected.".into(),
                 workspace: BlocksWorkspace::default(),
             };
         };
+
+        let host_name = self.block_host_label(&host);
+
+        // Never queue RPCs against an offline host or a core that lacks `blocks`.
+        if !self.backend().state(&host).is_connected() {
+            return BlocksSnapshot {
+                host_id: host,
+                host_name: host_name.clone(),
+                supported: true,
+                loading: false,
+                error: format!("{host_name} is not connected."),
+                workspace: BlocksWorkspace::default(),
+            };
+        }
+        if !self.blocks_offered(&host) {
+            return BlocksSnapshot {
+                host_id: host,
+                host_name,
+                supported: false,
+                loading: false,
+                error: String::new(),
+                workspace: BlocksWorkspace::default(),
+            };
+        }
 
         let now = self.now;
         let should_poll = {
@@ -131,14 +199,19 @@ impl AppCore {
                 entry.last_poll = now;
                 entry.loading = true;
             }
-            let _ = self.send_block_rpc(&host, "block.types", json!({}), BlockCall::Types);
-            let _ = self.send_block_rpc(&host, "block.list", json!({}), BlockCall::List);
+            if !self.has_inflight_block_call(&host, |c| matches!(c, BlockCall::Types)) {
+                let _ = self.send_block_rpc(&host, "block.types", json!({}), BlockCall::Types);
+            }
+            if !self.has_inflight_block_call(&host, |c| matches!(c, BlockCall::List)) {
+                let _ = self.send_block_rpc(&host, "block.list", json!({}), BlockCall::List);
+            }
             self.refresh_active_block(&host);
         }
 
         let entry = self.blocks.hosts.entry(host.clone()).or_default();
         BlocksSnapshot {
             host_id: host,
+            host_name,
             supported: true,
             loading: entry.loading,
             error: entry.error.clone(),
@@ -156,20 +229,24 @@ impl AppCore {
         if let Some((id, paradigm)) = active {
             match paradigm {
                 BlockParadigm::Tui => {
-                    let _ = self.send_block_rpc(
-                        host,
-                        "block.draw",
-                        json!({ "id": id, "cols": 88, "rows": 26, "focused": true }),
-                        BlockCall::Draw { id },
-                    );
+                    if !self.has_inflight_block_call(host, |c| matches!(c, BlockCall::Draw { id: cid } if cid == &id)) {
+                        let _ = self.send_block_rpc(
+                            host,
+                            "block.draw",
+                            json!({ "id": id, "cols": 88, "rows": 26, "focused": true }),
+                            BlockCall::Draw { id },
+                        );
+                    }
                 }
                 BlockParadigm::Gui => {
-                    let _ = self.send_block_rpc(
-                        host,
-                        "block.render",
-                        json!({ "id": id, "width": 1200, "height": 800 }),
-                        BlockCall::Render { id },
-                    );
+                    if !self.has_inflight_block_call(host, |c| matches!(c, BlockCall::Render { id: cid } if cid == &id)) {
+                        let _ = self.send_block_rpc(
+                            host,
+                            "block.render",
+                            json!({ "id": id, "width": 1200, "height": 800 }),
+                            BlockCall::Render { id },
+                        );
+                    }
                 }
             }
         }
@@ -309,9 +386,10 @@ impl AppCore {
         let body = match result {
             Ok(raw) => serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!({})),
             Err(err) => {
+                let host_name = self.block_host_label(host);
                 let entry = self.blocks.hosts.entry(host.clone()).or_default();
                 entry.loading = false;
-                entry.error = err.clone();
+                entry.error = format!("{host_name}: {err}");
                 return true;
             }
         };
@@ -594,6 +672,7 @@ mod tests {
 
         let snap = core.blocks_snapshot("", "");
         assert!(snap.supported);
+        assert_eq!(snap.host_name, "Demo");
         assert_eq!(snap.workspace.types.len(), 4);
         let active_id = snap.workspace.active().unwrap().id.clone();
         assert_eq!(snap.workspace.active().unwrap().paradigm, BlockParadigm::Gui);
@@ -612,5 +691,125 @@ mod tests {
         let new_id = core.block_new("", "file-explorer-tui-lua", Some(BlockParadigm::Tui)).unwrap();
         assert!(!new_id.is_empty());
         core.block_close("", &new_id).unwrap();
+    }
+
+    #[test]
+    fn blocks_snapshot_names_queried_host_and_skips_offline_or_unsupported_hosts() {
+        use crate::backend::{Attached, Backend, BackendError, BackendEvent, Diagnostics, ServerInfo};
+        use crate::model::{ConnectionState, HostConfig, Workspace};
+        use crate::screen::Screen;
+        use std::sync::{Arc, Mutex};
+
+        struct StubBackend {
+            states: BTreeMap<String, ConnectionState>,
+            infos: BTreeMap<String, ServerInfo>,
+            rpcs: Arc<Mutex<Vec<(String, String)>>>,
+            next_tok: u64,
+        }
+
+        impl Backend for StubBackend {
+            fn connect(&mut self, _: &HostConfig, _: f64) {}
+            fn disconnect(&mut self, _: &str) {}
+            fn forget(&mut self, _: &str) {}
+            fn state(&self, host: &str) -> ConnectionState {
+                self.states.get(host).cloned().unwrap_or(ConnectionState::Disconnected)
+            }
+            fn workspaces(&self, _: &str) -> Vec<Workspace> { vec![] }
+            fn server_info(&self, host: &str) -> Option<ServerInfo> {
+                self.infos.get(host).cloned()
+            }
+            fn diagnostics(&self, _: &str) -> Diagnostics { Diagnostics::default() }
+            fn attach(&mut self, _: &crate::model::TerminalKey, _: u16, _: u16) -> Result<Attached, BackendError> {
+                Err(BackendError::Unsupported("stub".into()))
+            }
+            fn detach(&mut self, _: &crate::model::TerminalKey) {}
+            fn send_input(&mut self, _: &crate::model::TerminalKey, _: &[u8], _: f64) -> Result<u64, BackendError> {
+                Ok(0)
+            }
+            fn resize(&mut self, _: &crate::model::TerminalKey, _: u16, _: u16) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn create_terminal(&mut self, _: &str, _: &str, _: f64) -> Result<(), BackendError> {
+                Err(BackendError::Unsupported("stub".into()))
+            }
+            fn close_terminal(&mut self, _: &crate::model::TerminalKey) -> Result<(), BackendError> {
+                Err(BackendError::Unsupported("stub".into()))
+            }
+            fn rename_terminal(&mut self, _: &crate::model::TerminalKey, _: &str) -> Result<(), BackendError> {
+                Err(BackendError::Unsupported("stub".into()))
+            }
+            fn screen(&self, _: &crate::model::TerminalKey) -> Option<Screen> { None }
+            fn poll(&mut self, _: f64) -> Vec<BackendEvent> { vec![] }
+            fn kind(&self) -> &'static str { "stub" }
+            fn rpc(&mut self, host: &str, method: &str, _: String) -> Result<u64, BackendError> {
+                self.next_tok += 1;
+                self.rpcs.lock().unwrap().push((host.to_string(), method.to_string()));
+                Ok(self.next_tok)
+            }
+        }
+
+        let make_host = |id: &str, name: &str, local_socket: &str| HostConfig {
+            id: id.into(),
+            name: name.into(),
+            address: String::new(),
+            port: 0,
+            cert_sha256: String::new(),
+            token: String::new(),
+            tcp_address: String::new(),
+            quic_candidates: vec![],
+            tcp_candidates: vec![],
+            last_good: None,
+            core_id: String::new(),
+            local_socket: local_socket.into(),
+            ssh_target: String::new(),
+            ssh_via: false,
+            ssh_session: String::new(),
+        };
+
+        let rpcs = Arc::new(Mutex::new(Vec::new()));
+        let mut states = BTreeMap::new();
+        states.insert("h-offline".into(), ConnectionState::Disconnected);
+        states.insert("h-old".into(), ConnectionState::Connected { transport: crate::model::Transport::Quic });
+        states.insert("h-local".into(), ConnectionState::Connected { transport: crate::model::Transport::Local });
+
+        let mut infos = BTreeMap::new();
+        infos.insert("h-old".into(), ServerInfo { features: vec!["framed".into()], ..Default::default() });
+        infos.insert("h-local".into(), ServerInfo { features: vec!["framed".into(), "blocks".into()], ..Default::default() });
+
+        let backend = StubBackend { states, infos, rpcs: rpcs.clone(), next_tok: 0 };
+        let mut core = AppCore::new(Box::new(backend));
+        core.hosts.push(make_host("h-offline", "Remote Box", ""));
+        core.hosts.push(make_host("h-old", "Old Server", ""));
+        core.hosts.push(make_host("h-local", "", "/tmp/regina.sock"));
+
+        // 1. Offline host: no RPC sent, clear host-named error.
+        let s_off = core.blocks_snapshot("h-offline", "");
+        assert_eq!(s_off.host_name, "Remote Box");
+        assert!(s_off.error.contains("Remote Box"));
+        assert!(rpcs.lock().unwrap().is_empty());
+
+        // 2. Connected host without `blocks` feature: no RPC sent, supported=false.
+        let s_old = core.blocks_snapshot("h-old", "");
+        assert_eq!(s_old.host_name, "Old Server");
+        assert!(!s_old.supported);
+        assert!(rpcs.lock().unwrap().is_empty());
+
+        // 3. Connected local host with `blocks` feature: unnamed local host displays "This computer",
+        //    polls once, and deduplicates in-flight calls across ticks.
+        core.now = 5000.0;
+        let s_loc = core.blocks_snapshot("h-local", "");
+        assert_eq!(s_loc.host_name, "This computer");
+        assert!(s_loc.supported);
+        assert_eq!(rpcs.lock().unwrap().len(), 2); // block.types + block.list
+
+        // Polling again 3s later while calls are still in flight does NOT queue duplicates.
+        core.now = 8000.0;
+        let _ = core.blocks_snapshot("h-local", "");
+        assert_eq!(rpcs.lock().unwrap().len(), 2);
+
+        // Error answers include the queried computer's name.
+        assert!(core.blocks_answer(&"h-local".to_string(), 1, &Err("no reply from the core in time".into())));
+        let s_err = core.blocks_snapshot("h-local", "");
+        assert_eq!(s_err.error, "This computer: no reply from the core in time");
     }
 }

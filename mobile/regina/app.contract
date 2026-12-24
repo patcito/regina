@@ -758,9 +758,11 @@ shape BlockGuiRow
 
 shape BlocksView
   ready: bool
+  supported: bool
   loading: bool
   error: string
   hostId: string
+  hostName: string
   activeId: string
   activeTitle: string
   activeType: string
@@ -2832,10 +2834,20 @@ component Regina
     nav = push(nav, "/switcher")
   action openConnect
     nav = push(nav, "/connect")
+  // Keep activeHost synced with the currently visible terminal's computer so sidebar clicks
+  // across computer groups update host-scoped screens (like Custom Blocks) immediately.
+  task syncActiveHost when termKey != "" and term.host != "" and activeHost != term.host key=term.host
+    activeHost = term.host
+
   action openBlocks
-    blocksHost = home.activeHost
+    blocksHost = wsHostNow
+    blocksActive = ""
     blocksGen = blocksGen + 1
     nav = top(nav).name == "blocks" ? nav : push(nav, "/blocks")
+  action blockSwitchHost(id: string)
+    blocksHost = id
+    blocksActive = ""
+    blocksGen = blocksGen + 1
   action closeBlocks
     nav = back(nav)
   action afterBlocksDo
@@ -4690,12 +4702,19 @@ component Regina
                 image "symbol:back" color=ui.fg
               column flex=1 min-width=0 gap=1
                 text (blk.activeTitle != "" ? blk.activeTitle : "Custom Blocks") role="heading" aria-level=1 font="-exact-headline" color=ui.fg line-clamp=1 testId="blocks-title"
-                text (blk.activeType != "" ? `${blk.activeType} · ${blk.paradigm}` : "TypeScript & Lua block plugins") font="-exact-caption1" color=ui.muted line-clamp=1 testId="blocks-subtitle"
+                text (blk.activeType != "" ? `${blk.hostName != "" ? blk.hostName : activeHostLabel} · ${blk.activeType} · ${blk.paradigm}` : (blk.hostName != "" ? `Computer: ${blk.hostName}` : "TypeScript & Lua block plugins")) font="-exact-caption1" color=ui.muted line-clamp=1 testId="blocks-subtitle"
               if blk.canToggle
                 button press=blockToggleParadigm buttonStyle="bordered" testId="blocks-toggle-paradigm"
                   text (blk.paradigm == "gui" ? "Switch to TUI" : "Switch to GUI")
               button press=blockReload buttonStyle="bordered" testId="blocks-reload"
                 text "Reload"
+            if not demoMode and home.hosts.length > 1
+              scroll overflow-x="auto" overflow-y="hidden" flex-shrink=0 scrollbar-width="none" border-bottom-width=1 border-bottom-style="solid" border-bottom-color=ui.border testId="blocks-hosts"
+                row gap=6 align-items="center" padding="4px 12px"
+                  text "Computer:" font="-exact-caption1" color=ui.muted white-space="nowrap"
+                  for h in home.hosts key=h.id
+                    button press=blockSwitchHost(h.id) appearance="none" padding="3px 8px" border-radius=6 background-color=(h.id == blk.hostId ? ui.fill : "transparent") border-width=1 border-style="solid" border-color=(h.id == blk.hostId ? ui.fg : ui.border) testId=`block-host-${h.id}`
+                      text h.name font="-exact-caption1" font-weight=(h.id == blk.hostId ? 600 : 400) color=ui.fg white-space="nowrap"
             // Block picker (registered types) + open block tabs
             scroll overflow-x="auto" overflow-y="hidden" flex-shrink=0 scrollbar-width="none" border-bottom-width=1 border-bottom-style="solid" border-bottom-color=ui.border testId="blocks-bar"
               row gap=6 align-items="center" padding="6px 12px"
@@ -4710,10 +4729,13 @@ component Regina
                     text `+ ${t.title}` white-space="nowrap"
             if blk.error != ""
               column flex=1 min-height=0 align-items="center" justify-content="center" padding=24 testId="blocks-error"
-                EmptyState(symbol="symbol:alert", title="Blocks Unavailable", message=blk.error)
+                EmptyState(symbol="symbol:alert", title=(blk.hostName != "" ? `Blocks Unavailable on ${blk.hostName}` : "Blocks Unavailable"), message=blk.error)
+            else if blk.ready and not blk.supported
+              column flex=1 min-height=0 align-items="center" justify-content="center" padding=24 testId="blocks-unsupported"
+                EmptyState(symbol="symbol:layers", title="Custom Blocks Not Supported", message=`${blk.hostName != "" ? blk.hostName : "This computer"} does not advertise the blocks feature. Update regina-core with rgn update.`)
             else if blk.activeId == ""
               column flex=1 min-height=0 align-items="center" justify-content="center" padding=24 testId="blocks-empty"
-                EmptyState(symbol="symbol:layers", title="No Open Blocks", message="Choose a block type above to open a TUI or GUI block.")
+                EmptyState(symbol="symbol:layers", title="No Open Blocks", message=(blk.loading and blk.types.length == 0 ? `Checking ${blk.hostName != "" ? blk.hostName : "this computer"} for blocks...` : (blk.types.length == 0 ? `No block providers registered on ${blk.hostName != "" ? blk.hostName : "this computer"}.` : `Choose a block type above to open a TUI or GUI block on ${blk.hostName != "" ? blk.hostName : "this computer"}.`)))
             else if blk.paradigm == "tui"
               // TUI paradigm renderer (styled monospace frame + inline prompt + keyboard controls, no PTY)
               column flex=1 min-height=0 background-color=ui.raised testId="blocks-tui-view"
