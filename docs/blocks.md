@@ -142,6 +142,12 @@ bun run blocks/sdk-ts/src/runner.ts path/to/block.ts --port 4321
 rgn block register http://127.0.0.1:4321
 ```
 
+By default the runner binds `127.0.0.1`. When running inside a sandbox or container, pass `--host` (or set `REGINA_BLOCK_HOST`) to bind another interface such as `0.0.0.0`, and optionally `--advertise-host` (or `REGINA_BLOCK_ADVERTISE_HOST`) to control the URL printed and sent on `--register`:
+
+```bash
+bun run blocks/sdk-ts/src/runner.ts path/to/block.ts --host 0.0.0.0 --port 4321
+```
+
 ---
 
 ## Lua SDK (`blocks/sdk-lua`)

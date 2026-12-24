@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createBlockServer, defineBlock } from "../src/index.ts";
+import { createBlockServer, defineBlock, formatBlockUrl } from "../src/index.ts";
+import { parseRunnerArgs } from "../src/runner.ts";
 import { createLuaBlockServer } from "../../sdk-lua/host.ts";
 import { FileExplorerTuiBlock } from "../../../examples/blocks/file-explorer-tui/file-explorer-tui.ts";
 import { FileExplorerGuiBlock } from "../../../examples/blocks/file-explorer-gui/file-explorer-gui.ts";
@@ -284,5 +285,79 @@ describe("Lua SDK + Runner (File Explorer TUI & Agents Board)", () => {
     const gui = await post(luaUrl, "/instances/render", { id: "agents-1" });
     expect(gui.root.kind).toBe("list");
     expect(gui.root.items[0].id).toBe("t7");
+  });
+});
+
+describe("Runner host binding and URL formatting", () => {
+  test("parseRunnerArgs defaults to 127.0.0.1 and honors env vars and CLI flags", () => {
+    const def = parseRunnerArgs(["a.ts"], {});
+    expect(def.host).toBe("127.0.0.1");
+    expect(def.advertiseHost).toBeUndefined();
+    expect(def.port).toBe(0);
+    expect(def.files).toEqual(["a.ts"]);
+
+    const fromEnv = parseRunnerArgs(["a.ts"], {
+      REGINA_BLOCK_HOST: "0.0.0.0",
+      REGINA_BLOCK_ADVERTISE_HOST: "127.0.0.1",
+      REGINA_BLOCK_PORT: "4321",
+    });
+    expect(fromEnv.host).toBe("0.0.0.0");
+    expect(fromEnv.advertiseHost).toBe("127.0.0.1");
+    expect(fromEnv.port).toBe(4321);
+
+    const fromFlags = parseRunnerArgs(
+      ["--host", "0.0.0.0", "--advertise-host=localhost", "-p", "5555", "b.ts"],
+      { REGINA_BLOCK_HOST: "127.0.0.1" },
+    );
+    expect(fromFlags.host).toBe("0.0.0.0");
+    expect(fromFlags.advertiseHost).toBe("localhost");
+    expect(fromFlags.port).toBe(5555);
+    expect(fromFlags.files).toEqual(["b.ts"]);
+
+    const shortHost = parseRunnerArgs(["-H", "0.0.0.0", "--public-host", "10.0.0.2", "c.ts"], {});
+    expect(shortHost.host).toBe("0.0.0.0");
+    expect(shortHost.advertiseHost).toBe("10.0.0.2");
+
+    expect(() => parseRunnerArgs(["--host"], {})).toThrow("--host requires a value");
+    expect(() => parseRunnerArgs(["--host="], {})).toThrow("--host requires a value");
+  });
+
+  test("formatBlockUrl handles wildcard and IPv6 hosts safely", () => {
+    expect(formatBlockUrl("127.0.0.1", 4321)).toBe("http://127.0.0.1:4321");
+    expect(formatBlockUrl("0.0.0.0", 4321)).toBe("http://127.0.0.1:4321");
+    expect(formatBlockUrl("0.0.0.0", 4321, "sandbox.local")).toBe("http://sandbox.local:4321");
+    expect(formatBlockUrl("::", 4321)).toBe("http://[::1]:4321");
+    expect(formatBlockUrl("::1", 4321)).toBe("http://[::1]:4321");
+  });
+
+  test("createBlockServer binds 127.0.0.1 by default and supports 0.0.0.0 with connectable URL", async () => {
+    const ping = defineBlock({
+      name: "ping-host-test",
+      title: "Ping",
+      paradigms: ["tui"],
+      draw(_ctx, frame) {
+        frame.line("pong");
+      },
+    });
+
+    const localSrv = await createBlockServer({ blocks: [ping] });
+    try {
+      expect(localSrv.host).toBe("127.0.0.1");
+      expect(localSrv.url).toBe(`http://127.0.0.1:${localSrv.port}`);
+      const m = await (await fetch(`${localSrv.url}/manifest`)).json();
+      expect(m.protocol).toBe("regina-block/1");
+    } finally {
+      await localSrv.close();
+    }
+
+    const wildcardSrv = await createBlockServer({ host: "0.0.0.0", blocks: [ping] });
+    try {
+      expect(wildcardSrv.host).toBe("0.0.0.0");
+      expect(wildcardSrv.url).toBe(`http://127.0.0.1:${wildcardSrv.port}`);
+      const m = await (await fetch(`${wildcardSrv.url}/manifest`)).json();
+      expect(m.types[0].type).toBe("ping-host-test");
+    } finally {
+      await wildcardSrv.close();
+    }
   });
 });
