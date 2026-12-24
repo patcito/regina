@@ -727,6 +727,7 @@ pub struct AppCore {
     /// What the person should be told about the workspace document (a write that failed), and its sequence number.
     note: String,
     note_seq: u64,
+    note_at: f64,
     attached: BTreeMap<String, bool>,
     /// Requests sent to the core and not answered yet, by terminal key.
     pending_attach: BTreeSet<String>,
@@ -845,6 +846,7 @@ impl AppCore {
             notifier: crate::notify::Notifier::default(),
             note: String::new(),
             note_seq: 0,
+            note_at: f64::NEG_INFINITY,
             attached: BTreeMap::new(),
             pending_attach: BTreeSet::new(),
             pending_close: BTreeSet::new(),
@@ -3319,8 +3321,13 @@ impl AppCore {
         for h in self.all_configs() {
             let e = self.backend_mut().take_layout_error(&h.id);
             if !e.is_empty() {
+                // Suppress repeating the exact same toast within 30 seconds.
+                if e == self.note && self.now - self.note_at < 30_000.0 {
+                    continue;
+                }
                 self.note = e;
                 self.note_seq += 1;
+                self.note_at = self.now;
             }
         }
     }

@@ -890,11 +890,11 @@ impl<C: ClientPort> Backend for RealBackend<C> {
         match self.links.get_mut(host) {
             Some(l) => {
                 let mut e = std::mem::take(&mut l.layout_problem);
-                if e.is_empty() && l.layout.loaded() {
-                    e = l.layout.take_error();
+                if e.is_empty() {
+                    e = l.layout.take_write_error();
                 }
                 for sync in l.machines.values_mut() {
-                    let machine_error = sync.take_error();
+                    let machine_error = sync.take_write_error();
                     if e.is_empty() {
                         e = machine_error;
                     }
@@ -1473,6 +1473,39 @@ mod tests {
         b.poll(4.0);
         assert_eq!(b.layout("h1").unwrap().doc.spaces.len(), 2);
         assert_eq!(b.take_layout_error("h1"), "");
+    }
+
+    #[test]
+    fn a_remote_machine_doc_get_timeout_does_not_toast_or_retry_in_a_loop() {
+        let (mut b, shared) = up();
+        // Host's own doc loads fine.
+        answer(&shared, 1, serde_json::json!({"value": {"spaces": []}, "version": 1}));
+        // A remote machine appears in the workspace list; its doc.get goes out as request 2.
+        shared.borrow_mut().workspaces.push(Workspace {
+            id: "m:box".into(),
+            name: "box".into(),
+            cwd: "/".into(),
+            terminals: vec![term("box/t1", Status::Idle)],
+        });
+        b.poll(2.0);
+        let docs_before = sent_docs(&shared).len();
+        assert_eq!(docs_before, 2, "host doc + box machine doc");
+
+        // The remote machine's doc.get times out.
+        shared.borrow_mut().events.push((
+            1,
+            PortEvent::Reply {
+                request: 2,
+                result: Err("no reply from the core in time".into()),
+            },
+        ));
+        b.poll(3.0);
+
+        // Must NOT pop a global toast and must NOT re-send doc.get on subsequent polls.
+        assert_eq!(b.take_layout_error("h1"), "");
+        b.poll(4.0);
+        b.poll(5.0);
+        assert_eq!(sent_docs(&shared).len(), docs_before, "no infinite retry loop");
     }
 
     #[test]
