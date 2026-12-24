@@ -47,8 +47,14 @@ pub struct Sync {
     inflight: Vec<Op>,
     waiting: Waiting,
     stale: bool,
+    /// A read failed (timeout, unreachable machine, undecodable doc): do not
+    /// retry on every poll until `changed()` or `reconnected()`, even if the
+    /// error text is inspected or taken.
+    read_failed: bool,
     conflicts: u32,
     error: String,
+    /// Only a failed user write (`doc.set`), surfaced once as a global toast.
+    write_error: String,
 }
 
 impl Default for Sync {
@@ -61,8 +67,10 @@ impl Default for Sync {
             inflight: Vec::new(),
             waiting: Waiting::Nothing,
             stale: true,
+            read_failed: false,
             conflicts: 0,
             error: String::new(),
+            write_error: String::new(),
         }
     }
 }
@@ -77,6 +85,7 @@ impl Sync {
         self.waiting = Waiting::Nothing;
         self.loaded = false;
         self.stale = true;
+        self.read_failed = false;
         self.conflicts = 0;
     }
 
@@ -113,7 +122,18 @@ impl Sync {
 
     /// Takes the error away once the person has been told.
     pub fn take_error(&mut self) -> String {
+        self.write_error.clear();
         std::mem::take(&mut self.error)
+    }
+
+    /// Takes a failed write (`doc.set`) error once for the global toast.
+    /// Background read (`doc.get`) failures are never returned here.
+    pub fn take_write_error(&mut self) -> String {
+        let e = std::mem::take(&mut self.write_error);
+        if !e.is_empty() && self.error == e {
+            self.error.clear();
+        }
+        e
     }
 
     pub fn busy(&self) -> bool {
@@ -135,8 +155,9 @@ impl Sync {
             return None;
         }
         if !self.loaded || self.stale {
-            // A refused read (undecodable document) is not retried on every poll: a change or a reconnect rearms it.
-            if !self.loaded && !self.error.is_empty() && !self.stale {
+            // A failed read (timeout, unreachable machine, undecodable doc) is not retried on every poll:
+            // a change or a reconnect rearms it.
+            if !self.loaded && self.read_failed && !self.stale {
                 return None;
             }
             self.waiting = Waiting::Get;
@@ -174,15 +195,18 @@ impl Sync {
                     self.base = doc;
                     self.version = version;
                     self.loaded = true;
+                    self.read_failed = false;
                     self.error.clear();
                 }
                 Err(e) => {
                     // Never write over a document we cannot read.
                     self.loaded = false;
+                    self.read_failed = true;
                     self.error = e;
                 }
             },
             Err(e) => {
+                self.read_failed = true;
                 self.error = e;
                 // Try again on the next change or reconnect, not in a loop.
             }
@@ -203,13 +227,16 @@ impl Sync {
                 self.inflight.clear();
                 self.version = version;
                 self.conflicts = 0;
+                self.write_error.clear();
             }
             SetOutcome::Conflict { value, version } => {
                 self.conflicts += 1;
                 if self.conflicts > MAX_CONFLICTS {
                     self.inflight.clear();
                     self.conflicts = 0;
-                    self.error = "The layout kept changing while it was being saved. Try again.".into();
+                    let msg = "The layout kept changing while it was being saved. Try again.".to_string();
+                    self.error = msg.clone();
+                    self.write_error = msg;
                     self.stale = true;
                     return;
                 }
@@ -222,13 +249,16 @@ impl Sync {
                     Err(e) => {
                         self.inflight.clear();
                         self.loaded = false;
-                        self.error = e;
+                        self.read_failed = true;
+                        self.error = e.clone();
+                        self.write_error = e;
                     }
                 }
             }
             SetOutcome::Failed(e) => {
                 self.inflight.clear();
-                self.error = e;
+                self.error = e.clone();
+                self.write_error = e;
                 self.stale = true;
             }
         }
@@ -373,5 +403,29 @@ mod tests {
         assert_eq!(s.next_request(), Some(Send::Get));
         s.got(Ok((json!({"spaces": [{"id": "n", "tabs": []}]}), 2)));
         assert_eq!(s.view().spaces[0].id, "n");
+    }
+
+    #[test]
+    fn a_failed_background_read_never_pops_a_write_toast_or_retries_in_a_loop() {
+        let mut s = Sync::default();
+        assert_eq!(s.next_request(), Some(Send::Get));
+        s.got(Err("no reply from the core in time".into()));
+        // Background read failure must not surface as a write toast.
+        assert_eq!(s.take_write_error(), "");
+        // Even if the diagnostic error is taken, next_request must stay idle until changed/reconnected.
+        assert_eq!(s.take_error(), "no reply from the core in time");
+        assert_eq!(s.next_request(), None);
+        s.reconnected();
+        assert_eq!(s.next_request(), Some(Send::Get));
+    }
+
+    #[test]
+    fn a_failed_refresh_read_after_load_never_pops_a_write_toast() {
+        let mut s = loaded(json!({"spaces": []}), 1);
+        s.changed();
+        assert_eq!(s.next_request(), Some(Send::Get));
+        s.got(Err("no reply from the core in time".into()));
+        assert_eq!(s.take_write_error(), "");
+        assert_eq!(s.next_request(), None);
     }
 }
