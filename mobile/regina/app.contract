@@ -2837,7 +2837,10 @@ component Regina
   // Keep activeHost synced with the currently visible terminal's computer so sidebar clicks
   // across computer groups update host-scoped screens (like Custom Blocks) immediately.
   task syncActiveHost when termKey != "" and term.host != "" and activeHost != term.host key=term.host
-    activeHost = term.host
+    after(1, syncActiveHostNow)
+  action syncActiveHostNow
+    if termKey != "" and term.host != ""
+      activeHost = term.host
 
   action openBlocks
     blocksHost = wsHostNow
