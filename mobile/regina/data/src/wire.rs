@@ -187,7 +187,10 @@ impl Wire {
                     Duration::from_secs(5),
                 );
             }
-            return Err(ForwardError::NotListening { port: remote_port });
+            return Err(ForwardError::NothingListening {
+                port: remote_port,
+                reason: "nothing listening".into(),
+            });
         }
 
         Ok(forwarded)
