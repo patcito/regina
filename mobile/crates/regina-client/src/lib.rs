@@ -18,6 +18,7 @@ pub mod blocks;
 mod client;
 mod conn;
 pub mod exec;
+pub mod forward;
 pub mod logcat;
 mod model;
 pub mod pairing;

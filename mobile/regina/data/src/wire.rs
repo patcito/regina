@@ -22,6 +22,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use exact_runner::Native;
 use regina_app::backend::TermStream;
@@ -104,6 +105,95 @@ impl Wire {
             .iter()
             .find(|(_, h)| *h == host)
             .map(|(c, _)| *c)
+    }
+
+    /// Ensures a loopback-only (`127.0.0.1`) forward to `remote_port` on `host_id`
+    /// over its framed `regina-client` connection (`tunnel.open`).
+    pub fn forward_localhost(
+        &self,
+        host_id: &str,
+        remote_port: u16,
+        remote_host: Option<&str>,
+    ) -> Result<regina_client::forward::Forwarded, regina_client::forward::ForwardError> {
+        let conn = self
+            .connection(host_id)
+            .ok_or_else(|| regina_client::forward::ForwardError::TunnelFailed("host is not connected".into()))?;
+        self.with(|net| net.forward_localhost(conn, remote_port, remote_host))
+    }
+
+    /// Ensures a loopback-only (`127.0.0.1`) forward to `remote_port` on a routed
+    /// machine (`machine/tN`) via the host core's `forward.add` RPC (`on`, `local: "127.0.0.1"`,
+    /// `persist: false`). If `host_id` itself is remote (`!host_is_local`), chains a
+    /// `forward_localhost` hop from `host_id`'s `127.0.0.1:<host_local_port>` onto this laptop.
+    pub fn forward_routed_machine(
+        &self,
+        host_id: &str,
+        host_is_local: bool,
+        machine: &str,
+        remote_port: u16,
+        remote_host: Option<&str>,
+    ) -> Result<regina_client::forward::Forwarded, regina_client::forward::ForwardError> {
+        use regina_client::forward::{ForwardError, Forwarded, forward_add_params};
+
+        let conn = self
+            .connection(host_id)
+            .ok_or_else(|| ForwardError::TunnelFailed("host is not connected".into()))?;
+        let client = self
+            .with(|net| net.client(conn))
+            .ok_or_else(|| ForwardError::TunnelFailed("host is not connected".into()))?;
+
+        // `forward.add` reuses an existing forward for (on, port, host), tries binding
+        // `127.0.0.1:<port>` first, and falls back to an ephemeral `127.0.0.1:0` port.
+        let req = forward_add_params(machine, remote_port, remote_host);
+        let added = client
+            .call_timeout("forward.add", req, Duration::from_secs(10))
+            .map_err(|e| ForwardError::TunnelFailed(e.message))?;
+
+        let state = added.get("state").and_then(|v| v.as_str()).unwrap_or("active");
+        if state != "active" {
+            let reason = added
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("machine is unreachable");
+            return Err(ForwardError::TunnelFailed(format!("{machine}: {reason}")));
+        }
+
+        let host_local_port = added
+            .get("local")
+            .and_then(|v| v.as_u64())
+            .filter(|&p| (1..=65535).contains(&p))
+            .ok_or_else(|| ForwardError::TunnelFailed("core returned no local port".into()))? as u16;
+        let reused = added.get("created").and_then(|v| v.as_bool()) == Some(false);
+
+        let forwarded = if host_is_local {
+            Forwarded {
+                local_port: host_local_port,
+                reused,
+            }
+        } else {
+            // Multi-hop: `forward.add` bound `127.0.0.1:<host_local_port>` on the remote host;
+            // bring that port onto this laptop's `127.0.0.1` via `tunnel.open`.
+            self.forward_localhost(host_id, host_local_port, Some("127.0.0.1"))?
+        };
+
+        // `forward.add` binds lazily without probing the far port. Do a brief loopback probe
+        // through the forward: if the far `tunnel.open` is refused, `dial_tunnel` immediately
+        // closes our socket (EOF / reset), whereas a listening HTTP server keeps it open.
+        if !probe_forwarded_port(forwarded.local_port) {
+            if !reused {
+                let _ = client.call_timeout(
+                    "forward.rm",
+                    serde_json::json!({ "local": host_local_port }),
+                    Duration::from_secs(5),
+                );
+            }
+            return Err(ForwardError::NothingListening {
+                port: remote_port,
+                reason: "nothing listening".into(),
+            });
+        }
+
+        Ok(forwarded)
     }
 
     /// The terminal canvas's link to one attached terminal. `echo` is the
@@ -467,12 +557,62 @@ pub fn stream_event(event: TermStream) -> Option<regina_terminal::StreamEvent> {
     })
 }
 
+/// Briefly probe a local `forward.add` listener to see whether the far end accepts
+/// connections. Returns `false` if the connect fails or the forward immediately closes
+/// the socket (EOF / reset, which is what `regina-core`'s `dial_tunnel` does when
+/// `tunnel.open` is refused). Returns `true` if a banner arrives or the socket stays
+/// open past the short read timeout (typical for an HTTP server awaiting a request).
+fn probe_forwarded_port(local_port: u16) -> bool {
+    use std::io::{ErrorKind, Read};
+    use std::net::{SocketAddr, TcpStream};
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], local_port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+    let mut buf = [0u8; 1];
+    match stream.read(&mut buf) {
+        Ok(0) => false,
+        Ok(_) => true,
+        Err(e) => matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+    }
+}
+
 /// The attach history the canvas asks for (the client's default).
 pub const ATTACH_HISTORY: u32 = 1000;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_forwarded_port_detects_immediate_close_and_open_listener() {
+        use std::net::TcpListener;
+
+        // 1. Listener that immediately drops accepted sockets (simulates refused far tunnel).
+        let refused = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let refused_port = refused.local_addr().unwrap().port();
+        let t1 = std::thread::spawn(move || {
+            if let Ok((sock, _)) = refused.accept() {
+                drop(sock);
+            }
+        });
+        assert!(!probe_forwarded_port(refused_port));
+        let _ = t1.join();
+
+        // 2. Listener that keeps the socket open (simulates HTTP server waiting for GET).
+        let open = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let open_port = open.local_addr().unwrap().port();
+        let t2 = std::thread::spawn(move || {
+            if let Ok((sock, _)) = open.accept() {
+                std::thread::sleep(Duration::from_millis(500));
+                drop(sock);
+            }
+        });
+        assert!(probe_forwarded_port(open_port));
+        let _ = t2.join();
+    }
 
     #[test]
     fn workspaces_and_history_cache_evicts_on_hang_up() {

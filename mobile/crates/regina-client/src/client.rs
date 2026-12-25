@@ -214,6 +214,14 @@ enum Cmd {
     Frame { id: u64, epoch: u64, kind: u8, payload: Vec<u8> },
     Credit { id: u64, epoch: u64, n: usize },
     Detach { id: u64 },
+    TunnelOpen {
+        port: u16,
+        host: Option<String>,
+        tx: mpsc::Sender<Option<Vec<u8>>>,
+        reply: mpsc::Sender<Result<u32>>,
+    },
+    TunnelData { channel: u32, data: Vec<u8> },
+    TunnelClose { channel: u32 },
     Reconnect,
     Disconnect,
     Shutdown,
@@ -366,6 +374,24 @@ impl Client {
     pub fn call_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         let method = method.to_string();
         self.blocking(timeout, |reply| Cmd::Call { method, params, reply })
+    }
+
+    /// Opens a framed TCP tunnel (`tunnel.open`) to loopback `port` on the remote core.
+    pub fn open_tunnel(&self, port: u16, host: Option<&str>) -> Result<Box<dyn crate::forward::TunnelStream>> {
+        let (data_tx, data_rx) = mpsc::channel::<Option<Vec<u8>>>();
+        let host_owned = host.map(str::to_string);
+        let channel = self.blocking(Duration::from_secs(10), |reply| Cmd::TunnelOpen {
+            port,
+            host: host_owned,
+            tx: data_tx,
+            reply,
+        })?;
+        Ok(Box::new(ClientTunnel {
+            channel,
+            cmd: self.cmd.clone(),
+            rx: data_rx,
+            closed: false,
+        }))
     }
 
     /// What the core said in `hello` on this connection, while connected.
@@ -866,7 +892,10 @@ fn refuse_while_down(shared: &Shared, cmd: Cmd) -> Option<End> {
         Cmd::Detach { id } => {
             shared.slots.lock().unwrap().remove(&id);
         }
-        Cmd::Input { .. } | Cmd::Frame { .. } | Cmd::Credit { .. } => {}
+        Cmd::TunnelOpen { reply, .. } => {
+            let _ = reply.send(Err(down()));
+        }
+        Cmd::Input { .. } | Cmd::Frame { .. } | Cmd::Credit { .. } | Cmd::TunnelData { .. } | Cmd::TunnelClose { .. } => {}
         Cmd::Reconnect => return Some(End::Reconnect),
         Cmd::Disconnect => return Some(End::Disconnect),
         Cmd::Shutdown => return Some(End::Shutdown),
@@ -1215,6 +1244,7 @@ enum Pending {
     Subscribe,
     Layout,
     Attach { id: u64, epoch: u64, resumed: bool, reply: Option<mpsc::Sender<Result<()>>> },
+    Tunnel { channel: u32, tx: mpsc::Sender<Option<Vec<u8>>>, reply: mpsc::Sender<Result<u32>> },
 }
 
 fn rpc_error(e: &Value) -> Error {
@@ -1237,6 +1267,9 @@ struct Session<'a> {
     events_channel: Option<u32>,
     terminals: Terminals,
     channels: HashMap<u32, u64>,
+    /// Active `tunnel.open` channels (bit-31 channel ids) -> data receiver in forwarder.
+    tunnels: HashMap<u32, mpsc::Sender<Option<Vec<u8>>>>,
+    next_tunnel: u32,
     /// Frames that arrived on a per-channel QUIC uni stream slightly ahead of the
     /// channel-0 `terminal.attach` / `events.subscribe` reply that installs the channel.
     early_frames: HashMap<u32, Vec<frame::Frame>>,
@@ -1388,6 +1421,8 @@ impl<'a> Session<'a> {
             events_channel: None,
             terminals: Terminals::default(),
             channels: HashMap::new(),
+            tunnels: HashMap::new(),
+            next_tunnel: 1,
             early_frames: HashMap::new(),
             retransmit: RetransmitQueue::default(),
             last_rx: Instant::now(),
@@ -1611,6 +1646,26 @@ impl<'a> Session<'a> {
                     self.send(ch, frame::CLOSE, &[]);
                 }
             }
+            Cmd::TunnelOpen { port, host, tx, reply } => {
+                let seq = self.next_tunnel;
+                self.next_tunnel = self.next_tunnel.wrapping_add(1).max(1) & 0x7fff_ffff;
+                let channel = 0x8000_0000 | seq;
+                let mut params = json!({ "port": port, "channel": channel });
+                if let Some(h) = host {
+                    params["host"] = json!(h);
+                }
+                self.request("tunnel.open", params, Pending::Tunnel { channel, tx, reply });
+            }
+            Cmd::TunnelData { channel, data } => {
+                if self.tunnels.contains_key(&channel) {
+                    self.send(channel, frame::DATA, &data);
+                }
+            }
+            Cmd::TunnelClose { channel } => {
+                if self.tunnels.remove(&channel).is_some() {
+                    self.send(channel, frame::CLOSE, &[]);
+                }
+            }
             Cmd::Reconnect => return Some(End::Reconnect),
             Cmd::Disconnect => return Some(End::Disconnect),
             Cmd::Shutdown => return Some(End::Shutdown),
@@ -1751,12 +1806,34 @@ impl<'a> Session<'a> {
             }
             return;
         }
+        if let Some(tx) = self.tunnels.get(&f.channel) {
+            match f.kind {
+                frame::DATA => {
+                    if !f.payload.is_empty() {
+                        self.send(f.channel, frame::CREDIT, &(f.payload.len() as u32).to_le_bytes());
+                        if tx.send(Some(f.payload)).is_err() {
+                            self.tunnels.remove(&f.channel);
+                            self.send(f.channel, frame::CLOSE, &[]);
+                        }
+                    }
+                }
+                frame::CLOSE => {
+                    let _ = tx.send(None);
+                    self.tunnels.remove(&f.channel);
+                }
+                _ => {}
+            }
+            return;
+        }
         let Some(&id) = self.channels.get(&f.channel) else {
             // On QUIC with per-channel uni streams, a stream's initial frame can
             // overtake the stream-0 attach/subscribe reply; buffer briefly while
             // any channel-opening RPC is in flight.
             if self.features.per_channel_streams
-                && self.pending.values().any(|p| matches!(p, Pending::Attach { .. } | Pending::Subscribe))
+                && self
+                    .pending
+                    .values()
+                    .any(|p| matches!(p, Pending::Attach { .. } | Pending::Subscribe | Pending::Tunnel { .. }))
             {
                 let q = self.early_frames.entry(f.channel).or_default();
                 if q.len() < 256 {
@@ -1858,6 +1935,24 @@ impl<'a> Session<'a> {
                 let layout = result.ok().map(|r| r["value"].clone()).unwrap_or(Value::Null);
                 self.shared.set_layout(layout);
             }
+            Pending::Tunnel { channel, tx, reply } => match result {
+                Ok(_) => {
+                    self.tunnels.insert(channel, tx);
+                    self.send(channel, frame::CREDIT, &(256u32 * 1024).to_le_bytes());
+                    if let Some(early) = self.early_frames.remove(&channel) {
+                        for f in early {
+                            self.frame(f);
+                        }
+                    }
+                    self.prune_early_frames();
+                    let _ = reply.send(Ok(channel));
+                }
+                Err(e) => {
+                    self.early_frames.remove(&channel);
+                    self.prune_early_frames();
+                    let _ = reply.send(Err(e));
+                }
+            },
             Pending::Attach { id, epoch, resumed, reply } => {
                 let mut slots = self.shared.slots.lock().unwrap();
                 let Some(slot) = slots.get_mut(&id).filter(|s| s.epoch == epoch) else {
@@ -1931,7 +2026,10 @@ impl<'a> Session<'a> {
 
     fn prune_early_frames(&mut self) {
         if !self.early_frames.is_empty()
-            && !self.pending.values().any(|p| matches!(p, Pending::Attach { .. } | Pending::Subscribe))
+            && !self
+                .pending
+                .values()
+                .any(|p| matches!(p, Pending::Attach { .. } | Pending::Subscribe | Pending::Tunnel { .. }))
         {
             self.early_frames.clear();
         }
@@ -1955,6 +2053,126 @@ impl<'a> Session<'a> {
         if pushed.layout {
             self.request("doc.get", json!({"name": model::LAYOUT_DOC}), Pending::Layout);
         }
+    }
+}
+
+struct ClientTunnel {
+    channel: u32,
+    cmd: tmpsc::UnboundedSender<Cmd>,
+    rx: mpsc::Receiver<Option<Vec<u8>>>,
+    closed: bool,
+}
+
+impl Drop for ClientTunnel {
+    fn drop(&mut self) {
+        if !self.closed {
+            let _ = self.cmd.send(Cmd::TunnelClose { channel: self.channel });
+        }
+    }
+}
+
+struct ClientTunnelReader {
+    rx: mpsc::Receiver<Option<Vec<u8>>>,
+}
+
+impl crate::forward::TunnelReader for ClientTunnelReader {
+    fn read_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        match self.rx.recv() {
+            Ok(Some(bytes)) => Ok(Some(bytes)),
+            Ok(None) | Err(_) => Ok(None),
+        }
+    }
+}
+
+struct ClientTunnelWriter {
+    channel: u32,
+    cmd: tmpsc::UnboundedSender<Cmd>,
+    closed: bool,
+}
+
+impl crate::forward::TunnelWriter for ClientTunnelWriter {
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.cmd
+            .send(Cmd::TunnelData {
+                channel: self.channel,
+                data: data.to_vec(),
+            })
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client closed"))
+    }
+
+    fn shutdown_write(&mut self) {
+        let _ = self.cmd.send(Cmd::TunnelData {
+            channel: self.channel,
+            data: Vec::new(),
+        });
+    }
+
+    fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            let _ = self.cmd.send(Cmd::TunnelClose { channel: self.channel });
+        }
+    }
+}
+
+impl Drop for ClientTunnelWriter {
+    fn drop(&mut self) {
+        crate::forward::TunnelWriter::close(self);
+    }
+}
+
+impl crate::forward::TunnelStream for ClientTunnel {
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.cmd
+            .send(Cmd::TunnelData {
+                channel: self.channel,
+                data: data.to_vec(),
+            })
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client closed"))
+    }
+
+    fn read_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        match self.rx.recv() {
+            Ok(Some(bytes)) => Ok(Some(bytes)),
+            Ok(None) | Err(_) => Ok(None),
+        }
+    }
+
+    fn shutdown_write(&mut self) {
+        let _ = self.cmd.send(Cmd::TunnelData {
+            channel: self.channel,
+            data: Vec::new(),
+        });
+    }
+
+    fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            let _ = self.cmd.send(Cmd::TunnelClose { channel: self.channel });
+        }
+    }
+
+    fn into_split(mut self: Box<Self>) -> (Box<dyn crate::forward::TunnelReader>, Box<dyn crate::forward::TunnelWriter>) {
+        self.closed = true;
+        let ch = self.channel;
+        let cmd = self.cmd.clone();
+        // Move rx out by swapping with a dummy channel.
+        let (_, dummy_rx) = mpsc::channel();
+        let rx = std::mem::replace(&mut self.rx, dummy_rx);
+        (
+            Box::new(ClientTunnelReader { rx }),
+            Box::new(ClientTunnelWriter {
+                channel: ch,
+                cmd,
+                closed: false,
+            }),
+        )
     }
 }
 
@@ -2260,5 +2478,106 @@ mod tests {
         // Even a freshly rebuilt runtime overrunning must surface the timeout and back off.
         assert_eq!(bound_overrun_action(1, true), BoundOverrunAction::FailAndBackoff);
         assert_eq!(bound_overrun_action(2, true), BoundOverrunAction::FailAndBackoff);
+    }
+
+    #[test]
+    fn early_quic_frames_for_pending_tunnel_are_buffered_and_drained_on_reply() {
+        let shared = Arc::new(Shared {
+            host: Mutex::new(Host::default()),
+            options: Options::default(),
+            inner: Mutex::new(Inner {
+                state: ConnectionState::Idle,
+                terminals: Vec::new(),
+                layout: Value::Null,
+                history: VecDeque::new(),
+                workspaces_rev: 1,
+                history_rev: 1,
+                blocks_rev: 1,
+            }),
+            listener: RwLock::new(None),
+            slots: Mutex::new(HashMap::new()),
+            next_slot: AtomicU64::new(1),
+            io_thread: OnceLock::new(),
+            serial: 1,
+        });
+        let (out_tx, mut out_rx) = tmpsc::unbounded_channel();
+        let mut session = Session {
+            shared: &shared,
+            write: out_tx,
+            quic: None,
+            features: Features {
+                per_channel_streams: true,
+                ..Features::default()
+            },
+            transport: Transport::Quic,
+            pending: HashMap::new(),
+            next_id: 1,
+            events_channel: None,
+            terminals: Terminals::from_snapshot(&Value::Null),
+            channels: HashMap::new(),
+            tunnels: HashMap::new(),
+            next_tunnel: 1,
+            early_frames: HashMap::new(),
+            retransmit: RetransmitQueue::default(),
+            last_rx: Instant::now(),
+            last_pty: HashMap::new(),
+            has_tcp: false,
+            severe: 0,
+            stats: (0, 0),
+            probe_ok: 0,
+        };
+
+        let channel = 0x8000_0007u32;
+        let (data_tx, data_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        session.pending.insert(
+            42,
+            Pending::Tunnel {
+                channel,
+                tx: data_tx,
+                reply: reply_tx,
+            },
+        );
+
+        // Simulate QUIC per-channel DATA and CLOSE overtaking the stream-0 RPC reply.
+        session.frame(frame::Frame {
+            channel,
+            kind: frame::DATA,
+            payload: b"hello".to_vec(),
+        });
+        session.frame(frame::Frame {
+            channel,
+            kind: frame::CLOSE,
+            payload: Vec::new(),
+        });
+        assert_eq!(session.early_frames.get(&channel).map(Vec::len), Some(2));
+        assert!(data_rx.try_recv().is_err());
+
+        // Now the stream-0 `tunnel.open` RPC reply arrives.
+        let reply_bytes = serde_json::to_vec(&json!({
+            "id": 42,
+            "result": { "channel": channel }
+        }))
+        .unwrap();
+        session.reply(&reply_bytes);
+
+        assert_eq!(reply_rx.try_recv().unwrap().unwrap(), channel);
+        assert_eq!(data_rx.try_recv().unwrap(), Some(b"hello".to_vec()));
+        assert_eq!(data_rx.try_recv().unwrap(), None);
+        assert!(session.early_frames.is_empty());
+        assert!(!session.tunnels.contains_key(&channel));
+
+        // Initial CREDIT + replenished CREDIT for the drained DATA frame were both sent.
+        let mut dec = frame::Decoder::default();
+        let mut credits = Vec::new();
+        while let Ok(bytes) = out_rx.try_recv() {
+            dec.push(&bytes);
+            while let Some(f) = dec.next_frame().unwrap() {
+                if f.channel == channel && f.kind == frame::CREDIT && f.payload.len() == 4 {
+                    credits.push(u32::from_le_bytes(f.payload.try_into().unwrap()));
+                }
+            }
+        }
+        assert_eq!(credits, vec![256 * 1024, 5]);
     }
 }
