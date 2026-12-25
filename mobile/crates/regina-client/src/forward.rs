@@ -122,6 +122,21 @@ pub fn parse_localhost_url(url: &str) -> Option<LocalhostLink> {
     })
 }
 
+/// Builds the `forward.add` JSON-RPC params for a transient click-to-forward on a routed machine.
+/// Always binds loopback `"127.0.0.1"` only and sets `"persist": false`.
+pub fn forward_add_params(machine: &str, remote_port: u16, remote_host: Option<&str>) -> serde_json::Value {
+    let mut p = serde_json::json!({
+        "on": machine,
+        "port": remote_port,
+        "local": "127.0.0.1",
+        "persist": false,
+    });
+    if let Some(h) = remote_host {
+        p["host"] = serde_json::json!(h);
+    }
+    p
+}
+
 // ------------------------------------------------------------ Tunnel trait
 
 /// One bidirectional byte stream to a remote loopback port (`tunnel.open`).
@@ -573,5 +588,22 @@ mod tests {
         // 4. Dropping target tears down the forward cleanly.
         mgr.drop_target("box");
         assert!(mgr.is_empty());
+    }
+
+    #[test]
+    fn forward_add_params_uses_on_loopback_host_only_and_non_persistent() {
+        let p = forward_add_params("buildbox", 5173, None);
+        assert_eq!(p["on"], "buildbox");
+        assert_eq!(p["port"], 5173);
+        assert_eq!(p["local"], "127.0.0.1");
+        assert_eq!(p["persist"], false);
+        assert!(p.get("machine").is_none());
+        assert!(p.get("host").is_none());
+
+        let p2 = forward_add_params("buildbox", 8080, Some("::1"));
+        assert_eq!(p2["on"], "buildbox");
+        assert_eq!(p2["host"], "::1");
+        assert_eq!(p2["local"], "127.0.0.1");
+        assert_eq!(p2["persist"], false);
     }
 }

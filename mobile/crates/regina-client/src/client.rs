@@ -1830,7 +1830,10 @@ impl<'a> Session<'a> {
             // overtake the stream-0 attach/subscribe reply; buffer briefly while
             // any channel-opening RPC is in flight.
             if self.features.per_channel_streams
-                && self.pending.values().any(|p| matches!(p, Pending::Attach { .. } | Pending::Subscribe))
+                && self
+                    .pending
+                    .values()
+                    .any(|p| matches!(p, Pending::Attach { .. } | Pending::Subscribe | Pending::Tunnel { .. }))
             {
                 let q = self.early_frames.entry(f.channel).or_default();
                 if q.len() < 256 {
@@ -1936,9 +1939,17 @@ impl<'a> Session<'a> {
                 Ok(_) => {
                     self.tunnels.insert(channel, tx);
                     self.send(channel, frame::CREDIT, &(256u32 * 1024).to_le_bytes());
+                    if let Some(early) = self.early_frames.remove(&channel) {
+                        for f in early {
+                            self.frame(f);
+                        }
+                    }
+                    self.prune_early_frames();
                     let _ = reply.send(Ok(channel));
                 }
                 Err(e) => {
+                    self.early_frames.remove(&channel);
+                    self.prune_early_frames();
                     let _ = reply.send(Err(e));
                 }
             },
@@ -2015,7 +2026,10 @@ impl<'a> Session<'a> {
 
     fn prune_early_frames(&mut self) {
         if !self.early_frames.is_empty()
-            && !self.pending.values().any(|p| matches!(p, Pending::Attach { .. } | Pending::Subscribe))
+            && !self
+                .pending
+                .values()
+                .any(|p| matches!(p, Pending::Attach { .. } | Pending::Subscribe | Pending::Tunnel { .. }))
         {
             self.early_frames.clear();
         }
@@ -2464,5 +2478,106 @@ mod tests {
         // Even a freshly rebuilt runtime overrunning must surface the timeout and back off.
         assert_eq!(bound_overrun_action(1, true), BoundOverrunAction::FailAndBackoff);
         assert_eq!(bound_overrun_action(2, true), BoundOverrunAction::FailAndBackoff);
+    }
+
+    #[test]
+    fn early_quic_frames_for_pending_tunnel_are_buffered_and_drained_on_reply() {
+        let shared = Arc::new(Shared {
+            host: Mutex::new(Host::default()),
+            options: Options::default(),
+            inner: Mutex::new(Inner {
+                state: ConnectionState::Idle,
+                terminals: Vec::new(),
+                layout: Value::Null,
+                history: VecDeque::new(),
+                workspaces_rev: 1,
+                history_rev: 1,
+                blocks_rev: 1,
+            }),
+            listener: RwLock::new(None),
+            slots: Mutex::new(HashMap::new()),
+            next_slot: AtomicU64::new(1),
+            io_thread: OnceLock::new(),
+            serial: 1,
+        });
+        let (out_tx, mut out_rx) = tmpsc::unbounded_channel();
+        let mut session = Session {
+            shared: &shared,
+            write: out_tx,
+            quic: None,
+            features: Features {
+                per_channel_streams: true,
+                ..Features::default()
+            },
+            transport: Transport::Quic,
+            pending: HashMap::new(),
+            next_id: 1,
+            events_channel: None,
+            terminals: Terminals::from_snapshot(&Value::Null),
+            channels: HashMap::new(),
+            tunnels: HashMap::new(),
+            next_tunnel: 1,
+            early_frames: HashMap::new(),
+            retransmit: RetransmitQueue::default(),
+            last_rx: Instant::now(),
+            last_pty: HashMap::new(),
+            has_tcp: false,
+            severe: 0,
+            stats: (0, 0),
+            probe_ok: 0,
+        };
+
+        let channel = 0x8000_0007u32;
+        let (data_tx, data_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        session.pending.insert(
+            42,
+            Pending::Tunnel {
+                channel,
+                tx: data_tx,
+                reply: reply_tx,
+            },
+        );
+
+        // Simulate QUIC per-channel DATA and CLOSE overtaking the stream-0 RPC reply.
+        session.frame(frame::Frame {
+            channel,
+            kind: frame::DATA,
+            payload: b"hello".to_vec(),
+        });
+        session.frame(frame::Frame {
+            channel,
+            kind: frame::CLOSE,
+            payload: Vec::new(),
+        });
+        assert_eq!(session.early_frames.get(&channel).map(Vec::len), Some(2));
+        assert!(data_rx.try_recv().is_err());
+
+        // Now the stream-0 `tunnel.open` RPC reply arrives.
+        let reply_bytes = serde_json::to_vec(&json!({
+            "id": 42,
+            "result": { "channel": channel }
+        }))
+        .unwrap();
+        session.reply(&reply_bytes);
+
+        assert_eq!(reply_rx.try_recv().unwrap().unwrap(), channel);
+        assert_eq!(data_rx.try_recv().unwrap(), Some(b"hello".to_vec()));
+        assert_eq!(data_rx.try_recv().unwrap(), None);
+        assert!(session.early_frames.is_empty());
+        assert!(!session.tunnels.contains_key(&channel));
+
+        // Initial CREDIT + replenished CREDIT for the drained DATA frame were both sent.
+        let mut dec = frame::Decoder::default();
+        let mut credits = Vec::new();
+        while let Ok(bytes) = out_rx.try_recv() {
+            dec.push(&bytes);
+            while let Some(f) = dec.next_frame().unwrap() {
+                if f.channel == channel && f.kind == frame::CREDIT && f.payload.len() == 4 {
+                    credits.push(u32::from_le_bytes(f.payload.try_into().unwrap()));
+                }
+            }
+        }
+        assert_eq!(credits, vec![256 * 1024, 5]);
     }
 }

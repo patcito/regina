@@ -3361,9 +3361,15 @@ impl Regina {
                                 if let Some(machine) = self.core.file_link_machine(&key) {
                                     if !machine.local {
                                         if let Some(tk) = regina_app::TerminalKey::decode(&key) {
+                                            let host_is_local = self
+                                                .core
+                                                .all_configs()
+                                                .iter()
+                                                .any(|h| h.id == tk.host && !h.local_socket.is_empty());
                                             let fwd = if machine.routed && !machine.machine_name.is_empty() {
                                                 self.wire.forward_routed_machine(
                                                     &tk.host,
+                                                    host_is_local,
                                                     &machine.machine_name,
                                                     link.port,
                                                     link.remote_host.as_deref(),
@@ -3420,12 +3426,19 @@ impl Regina {
                     let open = match open.filter(|o| !o.is_empty()) {
                         Some(o) => match opener::open_url(&o) {
                             Some(opened) => {
-                                v.notice = match opened {
-                                    Ok(target) => format!("Opening {target}"),
-                                    Err(e) => e,
-                                };
+                                match opened {
+                                    Ok(target) => {
+                                        if v.notice.is_empty() {
+                                            v.notice = format!("Opening {target}");
+                                            terminal::set_notice(&v.notice);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        v.notice = e;
+                                        terminal::set_notice(&v.notice);
+                                    }
+                                }
                                 links_log::line(|| format!("{key}: {}", v.notice));
-                                terminal::set_notice(&v.notice);
                                 None
                             }
                             None => Some(o),
