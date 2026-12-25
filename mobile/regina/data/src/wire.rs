@@ -106,6 +106,80 @@ impl Wire {
             .map(|(c, _)| *c)
     }
 
+    /// Ensures a loopback-only (`127.0.0.1`) forward to `remote_port` on `host_id`
+    /// over its framed `regina-client` connection (`tunnel.open`).
+    pub fn forward_localhost(
+        &self,
+        host_id: &str,
+        remote_port: u16,
+        remote_host: Option<&str>,
+    ) -> Result<regina_client::forward::Forwarded, regina_client::forward::ForwardError> {
+        let conn = self
+            .connection(host_id)
+            .ok_or_else(|| regina_client::forward::ForwardError::TunnelFailed("host is not connected".into()))?;
+        self.with(|net| net.forward_localhost(conn, remote_port, remote_host))
+    }
+
+    /// Ensures a loopback-only (`127.0.0.1`) forward to `remote_port` on a routed
+    /// machine (`machine/tN`) via the host core's `forward.list` / `forward.add` RPCs.
+    pub fn forward_routed_machine(
+        &self,
+        host_id: &str,
+        machine: &str,
+        remote_port: u16,
+        remote_host: Option<&str>,
+    ) -> Result<regina_client::forward::Forwarded, regina_client::forward::ForwardError> {
+        use regina_client::forward::{ForwardError, Forwarded};
+        use std::time::Duration;
+
+        let conn = self
+            .connection(host_id)
+            .ok_or_else(|| ForwardError::TunnelFailed("host is not connected".into()))?;
+        let client = self
+            .with(|net| net.client(conn))
+            .ok_or_else(|| ForwardError::TunnelFailed("host is not connected".into()))?;
+
+        // 1. Reuse an existing active forward for (machine, remote_port) if present.
+        if let Ok(listed) = client.call_timeout("forward.list", serde_json::json!({}), Duration::from_secs(5)) {
+            if let Some(arr) = listed.get("forwards").and_then(|v| v.as_array()) {
+                for f in arr {
+                    let m = f.get("machine").and_then(|v| v.as_str()).unwrap_or("");
+                    let p = f.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                    let state = f.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                    let local = f.get("local").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                    if m == machine && p == remote_port && state == "active" && local != 0 {
+                        return Ok(Forwarded { local_port: local, reused: true });
+                    }
+                }
+            }
+        }
+
+        // 2. Ask the host core to forward on 127.0.0.1:<remote_port>, falling back to 127.0.0.1:0.
+        let mut req = serde_json::json!({
+            "machine": machine,
+            "port": remote_port,
+            "local": format!("127.0.0.1:{remote_port}"),
+        });
+        if let Some(h) = remote_host {
+            req["host"] = serde_json::json!(h);
+        }
+        let added = match client.call_timeout("forward.add", req.clone(), Duration::from_secs(10)) {
+            Ok(v) => v,
+            Err(_) => {
+                req["local"] = serde_json::json!("127.0.0.1:0");
+                client
+                    .call_timeout("forward.add", req, Duration::from_secs(10))
+                    .map_err(|e| ForwardError::TunnelFailed(e.message))?
+            }
+        };
+        let local_port = added
+            .get("local")
+            .and_then(|v| v.as_u64())
+            .filter(|&p| (1..=65535).contains(&p))
+            .ok_or_else(|| ForwardError::TunnelFailed("core returned no local port".into()))? as u16;
+        Ok(Forwarded { local_port, reused: false })
+    }
+
     /// The terminal canvas's link to one attached terminal. `echo` is the
     /// hello's `regina_echo` (the session asks once, at attach).
     pub fn link(&self, host: &str, terminal: &str) -> Option<WireLink> {

@@ -755,3 +755,66 @@ fn the_port_runs_a_typed_exec_on_the_core_and_answers_its_output_decoded() {
     assert!(run(ExecCall::default()).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Clicking a localhost link on a remote core forwards it on 127.0.0.1 over `tunnel.open`,
+/// reuses the forward on repeat clicks, falls back when the port is already taken locally,
+/// and reports `NothingListening` when nothing answers on the remote port.
+#[test]
+fn the_port_forwards_remote_localhost_and_reuses_it() {
+    use regina_client::forward::ForwardError;
+    use regina_client::port::{Network, PortEvent};
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+
+    let core = Core::start();
+    let net = Network::new(quick());
+    let conn = net.dial(core.host());
+    let mut seen = Vec::new();
+    until("connected", LONG, || {
+        seen.extend(net.drain().into_iter().map(|(_, e)| e));
+        seen.iter()
+            .position(|e| matches!(e, PortEvent::State(ConnectionState::Connected { .. })))
+    });
+
+    // Start a real TCP echo service on loopback (simulating a dev server on the remote core).
+    let srv = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let remote_port = srv.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for incoming in srv.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut s = incoming;
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = s.read(&mut buf)
+                    && n > 0
+                {
+                    let _ = s.write_all(&buf[..n]);
+                }
+            });
+        }
+    });
+
+    // 1. Nothing listening on an unused port -> NothingListening.
+    let dead_port = free_port();
+    let err = net.forward_localhost(conn, dead_port, Some("127.0.0.1")).unwrap_err();
+    assert!(matches!(err, ForwardError::NothingListening { port, .. } if port == dead_port), "{err:?}");
+
+    // 2. Forward the live service: local port falls back (since `srv` already holds `remote_port`).
+    let first = net.forward_localhost(conn, remote_port, Some("127.0.0.1")).unwrap();
+    assert!(!first.reused);
+    assert_ne!(first.local_port, remote_port);
+
+    // Real TCP bytes flow through 127.0.0.1:<local_port> -> regina-client -> tunnel.open -> regina-core -> srv!
+    let mut sock = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, first.local_port))).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sock.write_all(b"ping-over-tunnel").unwrap();
+    let mut got = [0u8; 32];
+    let n = sock.read(&mut got).unwrap();
+    assert_eq!(&got[..n], b"ping-over-tunnel");
+
+    // 3. Second call reuses the exact same local port.
+    let second = net.forward_localhost(conn, remote_port, Some("127.0.0.1")).unwrap();
+    assert!(second.reused);
+    assert_eq!(second.local_port, first.local_port);
+
+    net.hang_up(conn);
+}

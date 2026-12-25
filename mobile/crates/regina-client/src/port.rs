@@ -219,6 +219,7 @@ pub struct Network {
     jobs: mpsc::Sender<Job>,
     /// `machine.exec` (the sidebar's git, the worktree dialogs): a lane of its own.
     exec_jobs: mpsc::Sender<Job>,
+    forwards: Arc<crate::forward::ForwardManager>,
     options: Options,
 }
 
@@ -257,6 +258,7 @@ impl Network {
             next_request: AtomicU64::new(1),
             jobs,
             exec_jobs,
+            forwards: Arc::new(crate::forward::ForwardManager::new()),
             options,
         }
     }
@@ -294,6 +296,7 @@ impl Network {
     }
 
     pub fn hang_up(&self, conn: ConnId) {
+        self.forwards.drop_target(&conn.to_string());
         let gone = self.conns.lock().unwrap().remove(&conn);
         if let Some(c) = gone {
             for (_, (_, stop)) in c.attachments {
@@ -319,6 +322,25 @@ impl Network {
 
     pub fn client(&self, conn: ConnId) -> Option<Arc<Client>> {
         self.conns.lock().unwrap().get(&conn).map(|c| c.client.clone())
+    }
+
+    /// Ensures a loopback-only (`127.0.0.1`) forward exists to `remote_port` on `conn`.
+    pub fn forward_localhost(
+        &self,
+        conn: ConnId,
+        remote_port: u16,
+        remote_host: Option<&str>,
+    ) -> std::result::Result<crate::forward::Forwarded, crate::forward::ForwardError> {
+        let client = self
+            .client(conn)
+            .ok_or_else(|| crate::forward::ForwardError::TunnelFailed("host is not connected".into()))?;
+        let key = crate::forward::ForwardKey {
+            target: conn.to_string(),
+            remote_port,
+            remote_host: remote_host.map(str::to_string),
+        };
+        let opener = Arc::new(ClientOpener(client));
+        self.forwards.ensure_forward(key, opener)
     }
 
     pub fn state(&self, conn: ConnId) -> Option<ConnectionState> {
@@ -575,6 +597,14 @@ fn pump(shared: Arc<Shared>, conn: ConnId, terminal: String, a: Arc<Attached>, s
             }
         }
     });
+}
+
+struct ClientOpener(Arc<Client>);
+
+impl crate::forward::TunnelOpener for ClientOpener {
+    fn open_tunnel(&self, port: u16, host: Option<&str>) -> Result<Box<dyn crate::forward::TunnelStream>> {
+        self.0.open_tunnel(port, host)
+    }
 }
 
 #[cfg(test)]

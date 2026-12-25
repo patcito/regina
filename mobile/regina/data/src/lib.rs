@@ -3350,6 +3350,71 @@ impl Regina {
                         }
                         None => open.and_then(|o| if open_in_editor(&cwd, &o) { None } else { Some(resolve_link(&cwd, &o)) }),
                     };
+                    // Remote localhost link auto-forwarding: on a real click of a localhost URL
+                    // (`127.0.0.1`, `localhost`, `[::1]`, `0.0.0.0` with a port) in a REMOTE
+                    // machine's terminal, automatically forward that port on 127.0.0.1 only and
+                    // rewrite the URL before opening in the browser. Links from "This computer"
+                    // (local) are left untouched.
+                    let open = match open.filter(|o| !o.is_empty()) {
+                        Some(o) => {
+                            if let Some(link) = regina_client::forward::parse_localhost_url(&o) {
+                                if let Some(machine) = self.core.file_link_machine(&key) {
+                                    if !machine.local {
+                                        if let Some(tk) = regina_app::TerminalKey::decode(&key) {
+                                            let fwd = if machine.routed && !machine.machine_name.is_empty() {
+                                                self.wire.forward_routed_machine(
+                                                    &tk.host,
+                                                    &machine.machine_name,
+                                                    link.port,
+                                                    link.remote_host.as_deref(),
+                                                )
+                                            } else {
+                                                self.wire.forward_localhost(
+                                                    &tk.host,
+                                                    link.port,
+                                                    link.remote_host.as_deref(),
+                                                )
+                                            };
+                                            match fwd {
+                                                Ok(f) => {
+                                                    let rewritten = link.rewrite(f.local_port);
+                                                    if f.local_port != link.port {
+                                                        v.notice = format!(
+                                                            "Forwarded remote :{} to 127.0.0.1:{}",
+                                                            link.port, f.local_port
+                                                        );
+                                                        terminal::set_notice(&v.notice);
+                                                    }
+                                                    links_log::line(|| {
+                                                        format!(
+                                                            "{key}: localhost forward :{} -> 127.0.0.1:{} (reused={})",
+                                                            link.port, f.local_port, f.reused
+                                                        )
+                                                    });
+                                                    Some(rewritten)
+                                                }
+                                                Err(e) => {
+                                                    v.notice = e.to_string();
+                                                    links_log::line(|| format!("{key}: localhost forward failed: {}", v.notice));
+                                                    terminal::set_notice(&v.notice);
+                                                    None
+                                                }
+                                            }
+                                        } else {
+                                            Some(o)
+                                        }
+                                    } else {
+                                        Some(o)
+                                    }
+                                } else {
+                                    Some(o)
+                                }
+                            } else {
+                                Some(o)
+                            }
+                        }
+                        None => None,
+                    };
                     // Exact's Linux host has no shell for openURL (it journals "unsupported" and opens nothing):
                     // the desktop opens the URL itself there, and says so, or why it could not.
                     let open = match open.filter(|o| !o.is_empty()) {
