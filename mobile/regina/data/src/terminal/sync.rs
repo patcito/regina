@@ -404,14 +404,16 @@ fn apply(key: &str, epoch: u64, events: Vec<StreamEvent>, bytes: usize) -> Unit 
         }
         if std::mem::take(&mut e.blur_pending) {
             e.session.focus(false);
+            e.pending_copy = None;
             // Not on screen: it never sets the size (W7a) until a canvas shows it.
             e.session.view(regina_terminal::regina_frame::msg::view::HIDDEN);
         }
-        // A program's clipboard write (OSC 52): copied once the lock is let go (copying may run a tool).
-        if let Some(text) = e.session.take_clipboard_write() {
-            if allowed {
-                copies.push(text);
-            }
+        // Always drain OSC 52 so writes from unfocused, warm, or hidden sessions never
+        // accumulate and fire later. Only the focused visible session may write to the clipboard.
+        if let Some(text) = e.session.take_clipboard_write()
+            && e.may_write_clipboard(key, allowed)
+        {
+            copies.push(text);
         }
         // Reading the scrollback out holds every terminal: it waits for typing to pause in all of them.
         let job = if quiet { e.session.take_history_job(at) } else { None };
@@ -696,6 +698,45 @@ mod tests {
         while step().is_some() {}
         assert_eq!(shown(bg), "bg-output");
         assert_eq!(shown(vis), "vis-output");
+
+        clear_visible();
+        set_thread(true);
+        super::super::detach(vis);
+        super::super::detach(bg);
+    }
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[test]
+    fn sync_apply_drops_osc52_from_background_and_unfocused_sessions() {
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _clip = super::super::tests::CLIPBOARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_thread(false);
+        let vis = "sync-osc52-vis";
+        let bg = "sync-osc52-bg";
+        attach(vis);
+        attach(bg);
+        set_visible_primary(Some(vis.to_string()));
+        set_visible_panes(std::iter::empty());
+
+        assert!(crate::clipboard::copy("initial"));
+        // Background session emits OSC 52 ("from-bg"): must be drained and dropped.
+        enqueue(bg, StreamEvent::Data(b"\x1b]52;c;ZnJvbS1iZw==\x07".to_vec()));
+        while step().is_some() {}
+        assert_eq!(crate::clipboard::paste().as_deref(), Some("initial"));
+        assert!(registry_lock().sessions.get(bg).unwrap().pending_copy.is_none());
+
+        // Focused visible session emits OSC 52 ("from-vis"): allowed.
+        enqueue(vis, StreamEvent::Data(b"\x1b]52;c;ZnJvbS12aXM=\x07".to_vec()));
+        while step().is_some() {}
+        assert_eq!(crate::clipboard::paste().as_deref(), Some("from-vis"));
+
+        // Unfocused visible session emits OSC 52 ("from-blurred"): must be drained and dropped.
+        assert!(crate::clipboard::copy("keep-blurred"));
+        registry_lock().sessions.get_mut(vis).unwrap().session.focus(false);
+        enqueue(vis, StreamEvent::Data(b"\x1b]52;c;ZnJvbS1ibHVycmVk\x07".to_vec()));
+        while step().is_some() {}
+        assert_eq!(crate::clipboard::paste().as_deref(), Some("keep-blurred"));
+        assert!(registry_lock().sessions.get(vis).unwrap().pending_copy.is_none());
 
         clear_visible();
         set_thread(true);

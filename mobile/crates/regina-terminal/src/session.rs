@@ -1654,6 +1654,11 @@ impl<L: Link> TerminalSession<L> {
         self.managed
     }
 
+    /// Whether the canvas currently has focus.
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
     /// The canvas's focus.
     pub fn focus(&mut self, on: bool) -> Changed {
         if self.focused == on {
@@ -1666,6 +1671,7 @@ impl<L: Link> TerminalSession<L> {
         if !on {
             self.held = 0;
             self.field.cancel();
+            self.clipboard_write = None;
         }
         if self.attached {
             self.link.focus(on);
