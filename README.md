@@ -148,3 +148,5 @@ Terminal emulation is powered by Ghostty's `libghostty-vt` (MIT); all credit for
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+See `docs/` for architecture and build notes.
