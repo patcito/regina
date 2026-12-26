@@ -1597,3 +1597,22 @@ fn resumed_stream_clears_ended_and_accepts_input() {
     s.key("KeyA", "a", 0, KeyAction::Down, now);
     assert!(s.link().sent.iter().any(|x| matches!(x, Sent::Input(_, b) if b == b"a")), "input sent after resume");
 }
+
+#[test]
+fn focus_loss_clears_pending_osc52_clipboard_write() {
+    let mut s = session(40, 4);
+    let now = Instant::now();
+    assert!(s.is_focused());
+    // Base64 of "secret".
+    data(&mut s, b"\x1b]52;c;c2VjcmV0\x07", now);
+    // Losing focus drops any untaken OSC 52 write so it cannot fire later.
+    s.focus(false);
+    assert!(!s.is_focused());
+    assert_eq!(s.take_clipboard_write(), None);
+
+    // Regaining focus accepts a fresh OSC 52 write.
+    s.focus(true);
+    assert!(s.is_focused());
+    data(&mut s, b"\x1b]52;c;ZnJlc2g=\x07", now);
+    assert_eq!(s.take_clipboard_write().as_deref(), Some("fresh"));
+}

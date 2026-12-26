@@ -186,6 +186,15 @@ struct Entry {
     cached: Option<CachedFrame>,
 }
 
+impl Entry {
+    /// Whether a program's OSC 52 clipboard write on `key` may touch the OS clipboard.
+    /// Only the currently focused, visible, non-warm session may write to the clipboard;
+    /// background, unfocused, warm, or hidden sessions must never overwrite it.
+    pub(super) fn may_write_clipboard(&self, key: &str, allowed: bool) -> bool {
+        allowed && !self.warm && !self.blur_pending && self.session.is_focused() && sync::is_visible(key)
+    }
+}
+
 /// A `Loopback` behind the session's boxed link, its output read back after each call.
 struct Shared(std::sync::Arc<Mutex<Loopback>>);
 
@@ -506,13 +515,14 @@ pub fn ingest(key: &str, event: StreamEvent) {
         }
         if std::mem::take(&mut e.blur_pending) {
             e.session.focus(false);
+            e.pending_copy = None;
             // Not on screen: it never sets the size (W7a) until a canvas shows it.
             e.session.view(regina_terminal::regina_frame::msg::view::HIDDEN);
         }
-        // A program's clipboard write (OSC 52) lands only when the setting lets programs copy. A host without
-        // a clipboard of the data crate's own gets it with the next answer, for the view's `copyText`.
+        // Always drain OSC 52 so writes from unfocused, warm, or hidden sessions never
+        // accumulate and fire later. Only the focused visible session may write to the clipboard.
         if let Some(text) = e.session.take_clipboard_write() {
-            if allowed && !crate::clipboard::copy(&text) {
+            if e.may_write_clipboard(key, allowed) && !crate::clipboard::copy(&text) {
                 e.pending_copy = Some(text);
             }
         }
@@ -974,6 +984,13 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
     };
     let sized = matches!(msg, Msg::Size { .. });
     let selected = matches!(msg, Msg::SelectDone);
+    let lost_focus = matches!(msg, Msg::Focus(false))
+        || matches!(msg, Msg::View(state) if state != regina_terminal::regina_frame::msg::view::FOCUSED);
+    if lost_focus {
+        if let Some(e) = registry().sessions.get_mut(key) {
+            e.pending_copy = None;
+        }
+    }
     let out = with(key, |s, now| {
         s.msg_from(&msg, origin, now);
     });
@@ -1013,8 +1030,14 @@ fn others_view(key: &str, state: u8) {
             continue;
         }
         match state {
-            view::HIDDEN if e.session.view_state() != Some(view::HIDDEN) => _ = e.session.view(view::HIDDEN),
-            view::FOCUSED if e.session.view_state() == Some(view::FOCUSED) => _ = e.session.view(demoted),
+            view::HIDDEN if e.session.view_state() != Some(view::HIDDEN) => {
+                e.pending_copy = None;
+                _ = e.session.view(view::HIDDEN);
+            }
+            view::FOCUSED if e.session.view_state() == Some(view::FOCUSED) => {
+                e.pending_copy = None;
+                _ = e.session.view(demoted);
+            }
             _ => {}
         }
     }
@@ -1430,7 +1453,7 @@ mod tests {
     }
 
     /// The tests that read the clipboard take turns: it is one per process.
-    static CLIPBOARD: Mutex<()> = Mutex::new(());
+    pub(super) static CLIPBOARD: Mutex<()> = Mutex::new(());
 
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     #[test]
@@ -1447,6 +1470,62 @@ mod tests {
         // OSC 52 from the program: the clipboard has it (base64 of "from the program").
         ingest(key, StreamEvent::Data(b"\x1b]52;c;ZnJvbSB0aGUgcHJvZ3JhbQ==\x07".to_vec()));
         assert_eq!(crate::clipboard::paste().as_deref(), Some("from the program"));
+        detach(key);
+    }
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[test]
+    fn osc52_clipboard_writes_require_focused_visible_non_warm_session() {
+        let _turn = CLIPBOARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = "test-osc52-focus-gate";
+        session_with(key, "");
+        sync::set_visible_primary(Some(key.to_string()));
+        sync::set_visible_panes(std::iter::empty());
+
+        // 1. Focused + visible session with clipboardWrite=true writes cleanly.
+        assert!(crate::clipboard::copy("sentinel"));
+        ingest(key, StreamEvent::Data(b"\x1b]52;c;Zm9jdXNlZA==\x07".to_vec())); // "focused"
+        assert_eq!(crate::clipboard::paste().as_deref(), Some("focused"));
+
+        // 2. Unfocused session (!is_focused()): OSC 52 is drained and dropped.
+        assert!(crate::clipboard::copy("keep-me"));
+        message(key, "focus 0").unwrap();
+        ingest(key, StreamEvent::Data(b"\x1b]52;c;dW5mb2N1c2Vk\x07".to_vec())); // "unfocused"
+        assert_eq!(crate::clipboard::paste().as_deref(), Some("keep-me"));
+        assert!(registry().sessions.get(key).unwrap().pending_copy.is_none());
+        // Regaining focus does not replay the dropped write.
+        message(key, "focus 1").unwrap();
+        assert_eq!(crate::clipboard::paste().as_deref(), Some("keep-me"));
+
+        // 3. Warm session (e.warm == true) or blur_pending == true: OSC 52 is drained and dropped.
+        assert!(crate::clipboard::copy("keep-warm"));
+        registry().sessions.get_mut(key).unwrap().warm = true;
+        ingest(key, StreamEvent::Data(b"\x1b]52;c;d2FybQ==\x07".to_vec())); // "warm"
+        assert_eq!(crate::clipboard::paste().as_deref(), Some("keep-warm"));
+        assert!(registry().sessions.get(key).unwrap().pending_copy.is_none());
+        registry().sessions.get_mut(key).unwrap().warm = false;
+
+        registry().sessions.get_mut(key).unwrap().blur_pending = true;
+        ingest(key, StreamEvent::Data(b"\x1b]52;c;Ymx1cg==\x07".to_vec())); // "blur"
+        assert_eq!(crate::clipboard::paste().as_deref(), Some("keep-warm"));
+        assert!(registry().sessions.get(key).unwrap().pending_copy.is_none());
+        message(key, "focus 1").unwrap();
+
+        // 4. Hidden/background session (!sync::is_visible(key)): OSC 52 is drained and dropped.
+        assert!(crate::clipboard::copy("keep-bg"));
+        sync::set_visible_primary(Some("other-active-tab".to_string()));
+        ingest(key, StreamEvent::Data(b"\x1b]52;c;aGlkZGVu\x07".to_vec())); // "hidden"
+        assert_eq!(crate::clipboard::paste().as_deref(), Some("keep-bg"));
+        assert!(registry().sessions.get(key).unwrap().pending_copy.is_none());
+
+        // 5. Focus loss clears any deferred pending_copy so it cannot fire later.
+        sync::set_visible_primary(Some(key.to_string()));
+        registry().sessions.get_mut(key).unwrap().pending_copy = Some("stale-deferred".into());
+        let v = message(key, "focus 0").unwrap().0;
+        assert!(v.copy.is_empty(), "blur must clear pending_copy before returning View");
+        assert!(registry().sessions.get(key).unwrap().pending_copy.is_none());
+
+        sync::clear_visible();
         detach(key);
     }
 
