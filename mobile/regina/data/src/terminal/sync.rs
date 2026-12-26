@@ -410,10 +410,10 @@ fn apply(key: &str, epoch: u64, events: Vec<StreamEvent>, bytes: usize) -> Unit 
         }
         // Always drain OSC 52 so writes from unfocused, warm, or hidden sessions never
         // accumulate and fire later. Only the focused visible session may write to the clipboard.
-        if let Some(text) = e.session.take_clipboard_write()
-            && e.may_write_clipboard(key, allowed)
-        {
-            copies.push(text);
+        if let Some(text) = e.session.take_clipboard_write() {
+            if e.may_write_clipboard(key, allowed) {
+                copies.push(text);
+            }
         }
         // Reading the scrollback out holds every terminal: it waits for typing to pause in all of them.
         let job = if quiet { e.session.take_history_job(at) } else { None };

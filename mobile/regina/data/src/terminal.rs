@@ -521,11 +521,10 @@ pub fn ingest(key: &str, event: StreamEvent) {
         }
         // Always drain OSC 52 so writes from unfocused, warm, or hidden sessions never
         // accumulate and fire later. Only the focused visible session may write to the clipboard.
-        if let Some(text) = e.session.take_clipboard_write()
-            && e.may_write_clipboard(key, allowed)
-            && !crate::clipboard::copy(&text)
-        {
-            e.pending_copy = Some(text);
+        if let Some(text) = e.session.take_clipboard_write() {
+            if e.may_write_clipboard(key, allowed) && !crate::clipboard::copy(&text) {
+                e.pending_copy = Some(text);
+            }
         }
     }
 }
@@ -987,10 +986,10 @@ pub fn message(key: &str, text: &str) -> Result<(View, Option<String>), String> 
     let selected = matches!(msg, Msg::SelectDone);
     let lost_focus = matches!(msg, Msg::Focus(false))
         || matches!(msg, Msg::View(state) if state != regina_terminal::regina_frame::msg::view::FOCUSED);
-    if lost_focus
-        && let Some(e) = registry().sessions.get_mut(key)
-    {
-        e.pending_copy = None;
+    if lost_focus {
+        if let Some(e) = registry().sessions.get_mut(key) {
+            e.pending_copy = None;
+        }
     }
     let out = with(key, |s, now| {
         s.msg_from(&msg, origin, now);
