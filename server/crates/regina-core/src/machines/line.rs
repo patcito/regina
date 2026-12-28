@@ -469,6 +469,42 @@ async fn watchdog(line: Arc<Line>, silence: Duration) {
     }
 }
 
+/// Frames of a just-opened stream, kept until its owner adopts it.
+#[derive(Default)]
+struct Buffer {
+    frames: Mutex<Vec<(u8, Vec<u8>)>>,
+    lost: AtomicBool,
+}
+
+impl LineChan for Buffer {
+    fn frame(&self, kind: u8, payload: &[u8]) {
+        self.frames.lock().unwrap().push((kind, payload.to_vec()));
+    }
+    fn lost(&self) {
+        self.lost.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Line {
+    /// Hands a stream channel to its owner, replaying what came early.
+    pub fn adopt_channel(&self, ch: u32, owner: Arc<dyn LineChan>) {
+        self.chans.lock().unwrap().insert(ch, owner.clone());
+        if let Some(b) = self.buffers.lock().unwrap().remove(&ch) {
+            for (k, p) in std::mem::take(&mut *b.frames.lock().unwrap()) {
+                owner.frame(k, &p);
+            }
+            if b.lost.load(Ordering::Relaxed) {
+                owner.lost();
+            }
+        }
+    }
+
+    pub fn drop_channel(&self, ch: u32) {
+        self.chans.lock().unwrap().remove(&ch);
+        self.buffers.lock().unwrap().remove(&ch);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,41 +563,5 @@ mod tests {
         let e = dial_failure(Some(255), "ssh: connect to host box port 22: Connection refused\n");
         assert_eq!(e.kind, "unreachable");
         assert!(e.message.contains("Connection refused"));
-    }
-}
-
-/// Frames of a just-opened stream, kept until its owner adopts it.
-#[derive(Default)]
-struct Buffer {
-    frames: Mutex<Vec<(u8, Vec<u8>)>>,
-    lost: AtomicBool,
-}
-
-impl LineChan for Buffer {
-    fn frame(&self, kind: u8, payload: &[u8]) {
-        self.frames.lock().unwrap().push((kind, payload.to_vec()));
-    }
-    fn lost(&self) {
-        self.lost.store(true, Ordering::Relaxed);
-    }
-}
-
-impl Line {
-    /// Hands a stream channel to its owner, replaying what came early.
-    pub fn adopt_channel(&self, ch: u32, owner: Arc<dyn LineChan>) {
-        self.chans.lock().unwrap().insert(ch, owner.clone());
-        if let Some(b) = self.buffers.lock().unwrap().remove(&ch) {
-            for (k, p) in std::mem::take(&mut *b.frames.lock().unwrap()) {
-                owner.frame(k, &p);
-            }
-            if b.lost.load(Ordering::Relaxed) {
-                owner.lost();
-            }
-        }
-    }
-
-    pub fn drop_channel(&self, ch: u32) {
-        self.chans.lock().unwrap().remove(&ch);
-        self.buffers.lock().unwrap().remove(&ch);
     }
 }

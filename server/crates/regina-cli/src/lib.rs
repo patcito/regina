@@ -134,6 +134,7 @@ pub fn main(argv: Vec<std::ffi::OsString>) -> i32 {
             return 0;
         }
         Some("__resume") => return resume::main(&args[1..]),
+        Some("__hook") => return regina_core::resume_hooks::run_hook_cli(&args[1..]),
         Some("__install-hooks") => return install_hooks_cmd(),
         #[cfg(windows)]
         Some("__setup") => return setup::main(&args[1..]),

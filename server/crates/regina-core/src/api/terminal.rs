@@ -605,6 +605,9 @@ pub async fn rm(ctx: &Ctx, p: &Value) -> RpcResult {
 pub async fn keep(ctx: &Ctx, p: &Value) -> RpcResult {
     let t = target(ctx, p)?;
     let on = p.get("keep").and_then(Value::as_bool).ok_or_else(|| RpcError::invalid("keep must be true or false"))?;
+    if on {
+        refresh_foreground(&t).await;
+    }
     let (changed, rs) = {
         let mut st = t.lock();
         let c = st.rec.keep != on;

@@ -10,9 +10,11 @@
 //! `config.toml`) is backed up first as `<file>.bak-agent-resume-<stamp>` and
 //! all unrelated settings, comments, and hooks are preserved.
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::Digest;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,6 +33,8 @@ pub struct Env {
     pub claude_config_dir: Option<PathBuf>,
     pub codex_home: Option<PathBuf>,
     pub agent_resume_dest: Option<PathBuf>,
+    pub core_exe: Option<PathBuf>,
+    pub is_windows: bool,
     pub path_dirs: Vec<PathBuf>,
     pub no_auto_hooks: bool,
 }
@@ -47,6 +51,8 @@ impl Env {
             claude_config_dir: var_path("CLAUDE_CONFIG_DIR"),
             codex_home: var_path("CODEX_HOME"),
             agent_resume_dest: var_path("AGENT_RESUME_DEST"),
+            core_exe: std::env::current_exe().ok(),
+            is_windows: cfg!(windows),
             path_dirs,
             no_auto_hooks: env_opt_out(),
         }
@@ -76,7 +82,7 @@ impl Env {
     }
 
     fn has_binary(&self, name: &str) -> bool {
-        let candidates: Vec<String> = if cfg!(windows) {
+        let candidates: Vec<String> = if self.is_windows {
             vec![format!("{name}.exe"), format!("{name}.cmd"), format!("{name}.bat"), name.to_string()]
         } else {
             vec![name.to_string()]
@@ -224,40 +230,63 @@ pub fn ensure_installed(env: &Env, config_enabled: bool, state_dir: Option<&Path
     let codex_present = env.codex_present();
     let dest = env.hook_dest();
     let dest_str = dest.to_string_lossy().into_owned();
+    let hook_target = if env.is_windows {
+        env.core_exe
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "regina-core.exe".into())
+    } else {
+        dest_str.clone()
+    };
 
-    if dest_str.contains('\'') {
-        let err = format!("hook install path cannot contain a single quote: {dest_str}");
-        return ResumeHooksStatus {
-            auto_enabled: true,
-            codex_trust_needed: false,
-            codex_trust_message: String::new(),
-            hook_path: Some(dest_str),
-            codex_digest: None,
-            claude: AgentHookStatus { status: "error".into(), note: err.clone(), ..Default::default() },
-            codex: AgentHookStatus { status: "error".into(), note: err, ..Default::default() },
-        };
-    }
-
-    if (claude_present || codex_present)
-        && let Err(e) = write_hook_script(&dest)
-    {
-        return ResumeHooksStatus {
-            auto_enabled: true,
-            codex_trust_needed: false,
-            codex_trust_message: String::new(),
-            hook_path: Some(dest_str),
-            codex_digest: None,
-            claude: AgentHookStatus { status: "error".into(), note: e.clone(), ..Default::default() },
-            codex: AgentHookStatus { status: "error".into(), note: e, ..Default::default() },
-        };
+    if env.is_windows {
+        if hook_target.contains('"') {
+            let err = format!("regina-core path cannot contain a double quote: {hook_target}");
+            return ResumeHooksStatus {
+                auto_enabled: true,
+                codex_trust_needed: false,
+                codex_trust_message: String::new(),
+                hook_path: Some(hook_target),
+                codex_digest: None,
+                claude: AgentHookStatus { status: "error".into(), note: err.clone(), ..Default::default() },
+                codex: AgentHookStatus { status: "error".into(), note: err, ..Default::default() },
+            };
+        }
+    } else {
+        if dest_str.contains('\'') {
+            let err = format!("hook install path cannot contain a single quote: {dest_str}");
+            return ResumeHooksStatus {
+                auto_enabled: true,
+                codex_trust_needed: false,
+                codex_trust_message: String::new(),
+                hook_path: Some(dest_str),
+                codex_digest: None,
+                claude: AgentHookStatus { status: "error".into(), note: err.clone(), ..Default::default() },
+                codex: AgentHookStatus { status: "error".into(), note: err, ..Default::default() },
+            };
+        }
+        if (claude_present || codex_present)
+            && let Err(e) = write_hook_script(&dest)
+        {
+            return ResumeHooksStatus {
+                auto_enabled: true,
+                codex_trust_needed: false,
+                codex_trust_message: String::new(),
+                hook_path: Some(dest_str),
+                codex_digest: None,
+                claude: AgentHookStatus { status: "error".into(), note: e.clone(), ..Default::default() },
+                codex: AgentHookStatus { status: "error".into(), note: e, ..Default::default() },
+            };
+        }
     }
 
     let stamp = backup_stamp();
+    let claude_cmd = format_hook_command(&hook_target, "claude", env.is_windows);
+    let codex_cmd = format_hook_command(&hook_target, "codex", env.is_windows);
 
     let claude = if claude_present {
         let file = env.claude_dir().join("settings.json");
-        let cmd = format!("'{dest_str}' claude");
-        install_json_hook(&file, &cmd, &stamp)
+        install_json_hook(&file, &claude_cmd, &stamp)
     } else {
         AgentHookStatus {
             status: "absent".into(),
@@ -265,12 +294,13 @@ pub fn ensure_installed(env: &Env, config_enabled: bool, state_dir: Option<&Path
         }
     };
 
+    let mut codex_hooks_written = false;
     let mut codex = if codex_present {
         let codex_home = env.codex_home();
         let hooks_file = codex_home.join("hooks.json");
         let config_file = codex_home.join("config.toml");
-        let cmd = format!("'{dest_str}' codex");
-        let mut st = install_json_hook(&hooks_file, &cmd, &stamp);
+        let mut st = install_json_hook(&hooks_file, &codex_cmd, &stamp);
+        codex_hooks_written = st.status == "installed";
         if st.status != "error" {
             match ensure_codex_features_hooks(&config_file, &stamp) {
                 Ok(cfg_res) => {
@@ -300,11 +330,14 @@ pub fn ensure_installed(env: &Env, config_enabled: bool, state_dir: Option<&Path
 
     let codex_active = matches!(codex.status.as_str(), "installed" | "already");
     let codex_digest = codex_active.then(|| {
-        let cmd = format!("'{dest_str}' codex");
         let mut h = sha2::Sha256::new();
-        h.update(cmd.as_bytes());
+        h.update(codex_cmd.as_bytes());
         h.update(b"\n");
-        h.update(HOOK_SCRIPT.as_bytes());
+        if !env.is_windows {
+            h.update(HOOK_SCRIPT.as_bytes());
+        } else {
+            h.update(regina_proto::VERSION.as_bytes());
+        }
         regina_proto::direct::hex(&h.finalize())
     });
 
@@ -312,7 +345,7 @@ pub fn ensure_installed(env: &Env, config_enabled: bool, state_dir: Option<&Path
     let bypass = codex.bypass_hook_trust.unwrap_or(false);
     let codex_trust_needed = codex_active
         && !bypass
-        && trust_state.trusted_codex_digest.as_deref() != codex_digest.as_deref();
+        && (codex_hooks_written || trust_state.trusted_codex_digest.as_deref() != codex_digest.as_deref());
 
     if codex_active {
         codex.trust_needed = Some(codex_trust_needed);
@@ -327,10 +360,21 @@ pub fn ensure_installed(env: &Env, config_enabled: bool, state_dir: Option<&Path
         auto_enabled: true,
         codex_trust_needed,
         codex_trust_message,
-        hook_path: (claude_present || codex_present).then_some(dest_str),
+        hook_path: (claude_present || codex_present).then_some(hook_target),
         codex_digest,
         claude,
         codex,
+    }
+}
+
+/// Formats the hook command string for Claude Code / Codex settings.
+/// On Windows, invokes `regina-core.exe __hook <agent>` with double quotes.
+/// On Unix, invokes the POSIX `agent-resume-hook` script with single quotes.
+pub fn format_hook_command(target: &str, agent: &str, is_windows: bool) -> String {
+    if is_windows {
+        format!("\"{target}\" __hook {agent}")
+    } else {
+        format!("'{target}' {agent}")
     }
 }
 
@@ -409,7 +453,7 @@ fn is_our_hook(entry: &Value) -> bool {
     entry
         .get("command")
         .and_then(Value::as_str)
-        .is_some_and(|c| c.contains("agent-resume-hook"))
+        .is_some_and(|c| c.contains("agent-resume-hook") || c.contains(" __hook "))
 }
 
 fn install_json_hook(file: &Path, command: &str, stamp: &str) -> AgentHookStatus {
@@ -634,6 +678,8 @@ fn ensure_codex_features_hooks(file: &Path, stamp: &str) -> Result<CodexConfigRe
 }
 
 /// Line-preserving edit that sets `hooks = true` under `[features]`.
+/// Handles standard `[features]` tables, dotted `features.hooks = ...` keys,
+/// and inline `features = { ... }` tables.
 pub fn set_toml_features_hooks_true(input: &str) -> String {
     if input.trim().is_empty() {
         return "[features]\nhooks = true\n".to_string();
@@ -648,6 +694,64 @@ pub fn set_toml_features_hooks_true(input: &str) -> String {
     let had_trailing_nl = input.ends_with('\n');
     if had_trailing_nl && lines.last().is_some_and(String::is_empty) {
         lines.pop();
+    }
+
+    // 1. Check for top-level dotted `features.hooks = ...` or inline `features = { ... }`.
+    let mut in_any_table = false;
+    for line in &mut lines {
+        let code = strip_toml_comment(line);
+        let trimmed = code.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_any_table = true;
+            continue;
+        }
+        if !in_any_table
+            && let Some((k, v)) = trimmed.split_once('=')
+        {
+            let key = k.trim();
+            if key == "features.hooks" {
+                let indent: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+                *line = format!("{indent}features.hooks = true");
+                let mut out = lines.join(nl);
+                out.push_str(nl);
+                return out;
+            }
+            if key == "features" {
+                let val = v.trim();
+                if val.starts_with('{') && val.ends_with('}') {
+                    let indent: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+                    let inner = val[1..val.len() - 1].trim();
+                    let new_inner = if inner.is_empty() {
+                        "hooks = true".to_string()
+                    } else {
+                        let mut found_hooks = false;
+                        let parts: Vec<String> = inner
+                            .split(',')
+                            .map(|p| {
+                                let pt = p.trim();
+                                if let Some((ik, _)) = pt.split_once('=')
+                                    && ik.trim() == "hooks"
+                                {
+                                    found_hooks = true;
+                                    return "hooks = true".to_string();
+                                }
+                                pt.to_string()
+                            })
+                            .filter(|p| !p.is_empty())
+                            .collect();
+                        if found_hooks {
+                            parts.join(", ")
+                        } else {
+                            format!("{}, hooks = true", parts.join(", "))
+                        }
+                    };
+                    *line = format!("{indent}features = {{ {new_inner} }}");
+                    let mut out = lines.join(nl);
+                    out.push_str(nl);
+                    return out;
+                }
+            }
+        }
     }
 
     let mut features_idx = None;
@@ -695,6 +799,233 @@ pub fn set_toml_features_hooks_true(input: &str) -> String {
     out
 }
 
+/// Pure OSC 7577 frame builder for `regina-core __hook <agent>`.
+/// Parses hook JSON from stdin, validates token/session_id, and returns the
+/// signed OSC 7577 escape sequence (or `None` when nothing should be sent).
+pub fn build_hook_osc(
+    agent: &str,
+    stdin_bytes: &[u8],
+    token: Option<&str>,
+    owner_pid: i32,
+    cwd_fallback: Option<&str>,
+    now_secs: i64,
+) -> Option<Vec<u8>> {
+    let token = token?;
+    if !(22..=64).contains(&token.len())
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    if owner_pid <= 0 {
+        return None;
+    }
+    let normalized = match agent {
+        "claude" | "codex" | "kimi" | "opencode" | "dsh-tui" | "deesh" => agent,
+        "antigravity" | "agy" => "agy",
+        _ => return None,
+    };
+
+    let v: Value = serde_json::from_slice(stdin_bytes).ok()?;
+    let sid = v.get("session_id").and_then(Value::as_str)?;
+    if sid.is_empty()
+        || sid.len() > 128
+        || sid.starts_with('-')
+        || !sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+
+    let event_name = v.get("hook_event_name").and_then(Value::as_str).unwrap_or("");
+    let source = v.get("source").and_then(Value::as_str).unwrap_or("");
+    let transcript = v.get("transcript_path").and_then(Value::as_str).unwrap_or("");
+    let transcript_exists = !transcript.is_empty()
+        && std::fs::metadata(transcript).is_ok_and(|m| m.len() > 0);
+    let resume = event_name == "UserPromptSubmit"
+        || matches!(source, "resume" | "compact")
+        || transcript_exists;
+
+    let mut argv: Vec<&str> = vec![normalized];
+    if resume {
+        match normalized {
+            "claude" | "agy" => {
+                argv.push("--resume");
+                argv.push(sid);
+            }
+            "codex" => {
+                argv.push("resume");
+                argv.push(sid);
+            }
+            "kimi" | "opencode" => {
+                argv.push("--session");
+                argv.push(sid);
+            }
+            "dsh-tui" | "deesh" => {
+                argv.push("--session");
+                argv.push(sid);
+                argv.push("--resume");
+            }
+            _ => return None,
+        }
+    }
+
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let encoded_args: Vec<String> = argv.iter().map(|a| b64.encode(a.as_bytes())).collect();
+    let cwd = v
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .or(cwd_fallback.filter(|c| !c.is_empty()));
+    let cwd_part = match cwd {
+        Some(c) => format!(":cwd={}", b64.encode(c.as_bytes())),
+        None => String::new(),
+    };
+    let body = format!(
+        "pid={owner_pid}:time={now_secs}:argv={}{cwd_part}",
+        encoded_args.join(",")
+    );
+    let mac = regina_proto::direct::hex(&sha2::Sha256::digest(
+        format!("{body}:{token}").as_bytes(),
+    ));
+    if body.len() + mac.len() + 16 > 2048 {
+        return None;
+    }
+    Some(format!("\x1b]7577;{body}:mac={mac}\x1b\\").into_bytes())
+}
+
+fn find_hook_owner_pid(agent: &str) -> Option<i32> {
+    if let Ok(s) = std::env::var("AGENT_RESUME_PID")
+        && let Ok(p) = s.trim().parse::<i32>()
+        && p > 0
+    {
+        return Some(p);
+    }
+    let me = std::process::id() as i32;
+    let first_parent = parent_pid_of(me)?;
+    let mut cur = first_parent;
+    for _ in 0..8 {
+        if cur <= 1 {
+            break;
+        }
+        if let Some(facts) = crate::platform::process_facts(cur)
+            && let Some(name) = facts["name"].as_str()
+        {
+            let base = name.strip_suffix(".exe").unwrap_or(name).to_ascii_lowercase();
+            let matches = base == agent
+                || (agent == "claude" && base == "node")
+                || ((agent == "antigravity" || agent == "agy") && (base == "agy" || base == "antigravity"))
+                || ((agent == "dsh-tui" || agent == "deesh") && (base == "dsh-tui" || base == "deesh" || base == "node"));
+            if matches {
+                return Some(cur);
+            }
+        }
+        match parent_pid_of(cur) {
+            Some(next) if next > 1 && next != cur => cur = next,
+            _ => break,
+        }
+    }
+    Some(first_parent)
+}
+
+fn parent_pid_of(pid: i32) -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after = stat.rsplit_once(')')?.1;
+        after.split_whitespace().nth(1)?.parse::<i32>().ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::parent_and_uid(pid).map(|(pp, _)| pp)
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::parent_pid(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn write_hook_osc(owner_pid: i32, frame: &[u8]) {
+    if let Ok(path) = std::env::var("AGENT_RESUME_TTY")
+        && !path.is_empty()
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+    {
+        let _ = f.write_all(frame);
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = owner_pid;
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+            let _ = f.write_all(frame);
+            return;
+        }
+        let _ = std::io::stdout().write_all(frame);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for fd in 0..=2 {
+            if let Ok(target) = std::fs::read_link(format!("/proc/{owner_pid}/fd/{fd}"))
+                && target.to_string_lossy().starts_with("/dev/pts/")
+                && let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&target)
+            {
+                let _ = f.write_all(frame);
+                return;
+            }
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open("/dev/tty") {
+            let _ = f.write_all(frame);
+            return;
+        }
+        let _ = std::io::stdout().write_all(frame);
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = owner_pid;
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open("/dev/tty") {
+            let _ = f.write_all(frame);
+            return;
+        }
+        let _ = std::io::stdout().write_all(frame);
+    }
+}
+
+/// Entrypoint for `regina-core __hook <agent>`. Always exits 0 and prints
+/// nothing on errors so agent hooks never block or fail.
+pub fn run_hook_cli(args: &[String]) -> i32 {
+    let mut stdin_bytes = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut stdin_bytes);
+    let token = std::env::var("OSC7577_TOKEN").ok();
+    let Some(agent) = args.first().map(String::as_str) else {
+        return 0;
+    };
+    let Some(owner_pid) = find_hook_owner_pid(agent) else {
+        return 0;
+    };
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let now_secs = crate::store::now_ms() as i64 / 1000;
+    if let Some(frame) = build_hook_osc(
+        agent,
+        &stdin_bytes,
+        token.as_deref(),
+        owner_pid,
+        cwd.as_deref(),
+        now_secs,
+    ) {
+        write_hook_osc(owner_pid, &frame);
+    }
+    0
+}
+
 fn strip_toml_comment(line: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
@@ -732,6 +1063,8 @@ mod tests {
             claude_config_dir: None,
             codex_home: None,
             agent_resume_dest: None,
+            core_exe: None,
+            is_windows: false,
             path_dirs: Vec::new(),
             no_auto_hooks: false,
         };
@@ -895,5 +1228,92 @@ mod tests {
         assert_eq!(r.claude.status, "error");
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "not json");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_install_registers_native_double_quoted_hook_command() {
+        let (root, mut env) = temp_env("windows");
+        env.is_windows = true;
+        env.core_exe = Some(PathBuf::from(r"C:\Users\pat\AppData\Local\Programs\regina-core\regina-core.exe"));
+        std::fs::create_dir_all(env.claude_dir()).unwrap();
+        std::fs::create_dir_all(env.codex_home()).unwrap();
+
+        let first = ensure_installed(&env, true, None);
+        assert_eq!(first.claude.status, "installed");
+        assert_eq!(first.codex.status, "installed");
+        assert!(!env.hook_dest().exists(), "no POSIX shell script written on Windows");
+
+        let claude_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(env.claude_dir().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(
+            claude_json["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+            r#""C:\Users\pat\AppData\Local\Programs\regina-core\regina-core.exe" __hook claude"#
+        );
+        let codex_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(env.codex_home().join("hooks.json")).unwrap()).unwrap();
+        assert_eq!(
+            codex_json["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+            r#""C:\Users\pat\AppData\Local\Programs\regina-core\regina-core.exe" __hook codex"#
+        );
+
+        // Idempotent on second run.
+        let second = ensure_installed(&env, true, None);
+        assert_eq!(second.claude.status, "already");
+        assert_eq!(second.codex.status, "already");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_hook_parses_json_and_signs_verifiable_osc_7577() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let me = std::process::id() as i32;
+        let now = crate::store::now_ms() as i64 / 1000;
+
+        // Claude UserPromptSubmit -> claude --resume <sid>
+        let input = br#"{"session_id":"sess-abc","hook_event_name":"UserPromptSubmit","cwd":"/proj"}"#;
+        let frame = build_hook_osc("claude", input, Some(token), me, None, now).unwrap();
+        let body = frame.strip_prefix(b"\x1b]7577;").unwrap().strip_suffix(b"\x1b\\").unwrap();
+        let verified = crate::resume::verify(body, Some(token), Some(i64::from(me))).unwrap();
+        assert_eq!(verified, (vec!["claude".into(), "--resume".into(), "sess-abc".into()], "/proj".into(), me));
+
+        // Codex SessionStart before first prompt -> bare codex
+        let start = br#"{"session_id":"c1","hook_event_name":"SessionStart"}"#;
+        let frame = build_hook_osc("codex", start, Some(token), me, Some("/w"), now).unwrap();
+        let body = frame.strip_prefix(b"\x1b]7577;").unwrap().strip_suffix(b"\x1b\\").unwrap();
+        let verified = crate::resume::verify(body, Some(token), Some(i64::from(me))).unwrap();
+        assert_eq!(verified, (vec!["codex".into()], "/w".into(), me));
+
+        // Codex UserPromptSubmit -> codex resume <sid>
+        let prompt = br#"{"session_id":"c1","hook_event_name":"UserPromptSubmit","cwd":"/w"}"#;
+        let frame = build_hook_osc("codex", prompt, Some(token), me, None, now).unwrap();
+        let body = frame.strip_prefix(b"\x1b]7577;").unwrap().strip_suffix(b"\x1b\\").unwrap();
+        let verified = crate::resume::verify(body, Some(token), Some(i64::from(me))).unwrap();
+        assert_eq!(verified, (vec!["codex".into(), "resume".into(), "c1".into()], "/w".into(), me));
+
+        // Rejects missing token or invalid session_id.
+        assert!(build_hook_osc("claude", input, None, me, None, now).is_none());
+        assert!(build_hook_osc("claude", br#"{"session_id":"-bad","hook_event_name":"UserPromptSubmit"}"#, Some(token), me, None, now).is_none());
+    }
+
+    #[test]
+    fn toml_features_hooks_handles_dotted_and_inline_tables() {
+        let dotted = "model = \"o3\"\nfeatures.hooks = false\n";
+        let out = set_toml_features_hooks_true(dotted);
+        let t: toml::Table = out.parse().unwrap();
+        assert_eq!(t["features"]["hooks"].as_bool(), Some(true));
+        assert_eq!(t["model"].as_str(), Some("o3"));
+
+        let inline_false = "features = { foo = true, hooks = false }\n";
+        let out = set_toml_features_hooks_true(inline_false);
+        let t: toml::Table = out.parse().unwrap();
+        assert_eq!(t["features"]["hooks"].as_bool(), Some(true));
+        assert_eq!(t["features"]["foo"].as_bool(), Some(true));
+
+        let inline_missing = "features = { foo = true }\n";
+        let out = set_toml_features_hooks_true(inline_missing);
+        let t: toml::Table = out.parse().unwrap();
+        assert_eq!(t["features"]["hooks"].as_bool(), Some(true));
+        assert_eq!(t["features"]["foo"].as_bool(), Some(true));
     }
 }
