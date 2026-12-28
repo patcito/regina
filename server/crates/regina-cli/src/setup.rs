@@ -100,6 +100,18 @@ fn install(dir: &Path, add_path: bool) -> Result<Vec<String>, String> {
             Err(e) => out.push(format!("could not add {} to your PATH: {e}", dir.display())),
         }
     }
+    // Install/update Claude Code and Codex resume hooks by default (explicit opt-out via REGINA_NO_AUTO_HOOKS=1).
+    let cfg_path = regina_core::paths::config_home().join("regina-core").join("config.toml");
+    let (cfg, _) = regina_core::config::load_lenient(&cfg_path);
+    let state_dir = regina_core::paths::Paths::resolve(cfg.socket.as_deref()).ok().map(|p| p.state);
+    let hook_status = regina_core::resume_hooks::ensure_installed(
+        &regina_core::resume_hooks::Env::from_process(),
+        cfg.auto_resume_hooks,
+        state_dir.as_deref(),
+    );
+    if hook_status.codex_trust_needed {
+        out.push(hook_status.codex_trust_message);
+    }
     // A running core takes the new binary with a planned restart (H5).
     if let Ok(paths) = regina_core::paths::Paths::resolve(None)
         && regina_core::local::answers(&paths.socket)

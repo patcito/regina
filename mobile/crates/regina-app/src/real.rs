@@ -1392,6 +1392,8 @@ mod tests {
             last_activity_ms: 1.0,
             cols: 80,
             rows: 24,
+            keep: false,
+            has_resume: false,
         }
     }
 

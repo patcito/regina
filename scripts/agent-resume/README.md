@@ -1,15 +1,36 @@
-# Resume Claude Code and Codex after a lost terminal
+# Resume coding agents after a lost terminal
 
 Regina brings back a kept terminal (`rgn keep <t>`, `rgn run --keep`, kept app
 panes) after its program was lost: a reboot, a holder crash, `rgn server stop`.
 A program that told the terminal how to resume it
 ([OSC 7577](https://www.superlogical.com/rex/docs/build/program-resume)) starts
-again there, in its folder. Everything else gets a fresh shell.
+again there, in its folder. Regina also detects interactive `kimi`, `opencode`,
+`antigravity` (`agy`), and `dsh-tui` (`deesh`) sessions automatically.
+Everything else gets a fresh shell.
 
 Claude Code and Codex do not send OSC 7577 themselves. `agent-resume-hook`
 sends it for them from their hooks, so a lost `claude` comes back as
 `claude ... --resume <session id>` and a lost `codex` as
 `codex resume ... <session id>`, in the folder it ran in.
+
+## Automatic setup (on by default)
+
+Installing or updating Regina (`install.sh`, `install.ps1`, Windows setup,
+`rgn update`) and starting `regina-core` automatically installs and updates the
+Claude Code and Codex resume hooks when those agents are present, including
+agents installed after Regina. Existing user settings in `~/.claude/settings.json`,
+`~/.codex/hooks.json`, and `~/.codex/config.toml` are preserved and backed up
+first as `<file>.bak-agent-resume-<time>`. `[features] hooks = true` is enabled
+in `~/.codex/config.toml` automatically.
+
+Codex still requires trusting a new or changed hook once: open Codex and run
+`/hooks`. Regina surfaces this notice in the app UI and `rgn server status`
+until Codex reports a session or `bypass_hook_trust = true` is configured.
+
+To opt out explicitly:
+
+- Set `REGINA_NO_AUTO_HOOKS=1` in the environment, or
+- Set `auto_resume_hooks = false` in `~/.config/regina-core/config.toml`.
 
 A planned core restart (`rgn server restart`, `rgn update`, a restart that
 only restarts the core and the app) and a core crash do not stop the programs

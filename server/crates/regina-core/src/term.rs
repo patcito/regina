@@ -196,7 +196,7 @@ impl Term {
         self.lock().rec.live()
     }
 
-    fn core(&self) -> Option<Arc<Core>> {
+    pub(crate) fn core(&self) -> Option<Arc<Core>> {
         self.core.upgrade()
     }
 
@@ -334,9 +334,19 @@ impl Term {
             if let Some(s) = &st.screen {
                 st.rec.win32_input = s.win32();
             }
+            let mut codex_reported = false;
+            let prev_resume_state = st.rec.resume_state();
             for body in fed.resume {
                 let token = st.rec.resume.as_ref().and_then(|r| r.token.as_deref());
                 if let Some((argv, cwd, pid)) = crate::resume::verify(&body, token, st.rec.pid) {
+                    if argv
+                        .first()
+                        .and_then(|a| std::path::Path::new(a).file_name())
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("codex") || n.eq_ignore_ascii_case("codex.exe"))
+                    {
+                        codex_reported = true;
+                    }
                     let saved = st.rec.resume.get_or_insert_default();
                     let before = saved.clone();
                     saved.set_command(argv, cwd, pid);
@@ -361,6 +371,14 @@ impl Term {
                     st.resume_gone = None;
                     resumed = true;
                 }
+            }
+            let next_resume_state = st.rec.resume_state();
+            if next_resume_state != prev_resume_state {
+                events.push(("resume_state", json!({"resume_state": next_resume_state})));
+            }
+            if codex_reported && let Some(c) = self.core() {
+                let mut hooks = c.resume_hooks.lock().unwrap();
+                crate::resume_hooks::mark_codex_trusted(&c.paths.state, &mut hooks);
             }
         }
         let persist = !events.is_empty() || later.is_some() || resumed || commands;

@@ -35,8 +35,14 @@ fn replacement(core: &Core, t: &Term) -> (Vec<String>, String) {
             if h.is_dir() { h.to_string_lossy().into_owned() } else { "/".into() }
         });
     // Kept in terminals.json, so a record from before a core restart or a
-    // reboot still counts.
-    let saved = st.rec.resume.as_ref().and_then(crate::resume::Saved::command);
+    // reboot still counts. Fall back to detected interactive agents (kimi,
+    // opencode, antigravity/agy, dsh-tui/deesh) when no OSC 7577 record exists.
+    let saved = st
+        .rec
+        .resume
+        .as_ref()
+        .and_then(crate::resume::Saved::command)
+        .or_else(|| st.rec.detected_agent_resume());
     let lost_argv = saved.as_ref().map(|r| r.0.clone()).or_else(|| st.rec.last_foreground_argv.clone()).unwrap_or_default();
     let rule = core.config.resume_rules.iter().find(|r| rule_matches(r, &lost_argv, &cwd));
     let resumed = match (rule, &saved) {

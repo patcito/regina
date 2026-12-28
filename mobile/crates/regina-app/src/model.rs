@@ -466,9 +466,19 @@ pub struct Terminal {
     pub last_activity_ms: f64,
     pub cols: u16,
     pub rows: u16,
+    /// Whether this terminal is kept (`keep = true` on the core).
+    #[serde(default)]
+    pub keep: bool,
+    /// Whether this kept terminal has a saved/resolvable resume command.
+    #[serde(default)]
+    pub has_resume: bool,
 }
 
 impl Terminal {
+    /// True when this terminal is kept (`keep = true`) but has no saved resume.
+    pub fn no_saved_resume(&self) -> bool {
+        self.keep && !self.has_resume
+    }
     pub fn app(&self) -> AppKind {
         AppKind::detect(&self.program, &self.title)
     }
@@ -825,6 +835,8 @@ mod tests {
             last_activity_ms: 0.0,
             cols: 80,
             rows: 24,
+            keep: false,
+            has_resume: false,
         };
         assert_eq!(t.display_title(), "Claude Code");
         assert_eq!(t.detail(), "Adding Apple Pay to checkout");
@@ -881,6 +893,8 @@ mod tests {
             last_activity_ms: 0.0,
             cols: 80,
             rows: 24,
+            keep: false,
+            has_resume: false,
         };
         let mut w = Workspace { id: "w".into(), name: "w".into(), cwd: "/".into(), terminals: vec![] };
         assert_eq!(w.status(), Status::Idle);
@@ -965,6 +979,8 @@ mod tests {
             last_activity_ms: 0.0,
             cols: 80,
             rows: 24,
+            keep: false,
+            has_resume: false,
         };
         assert_eq!(t.status_detail(), "Allow pnpm db:migrate?");
         assert_eq!(t.blocked_reason(), "Waiting for permission");
@@ -990,5 +1006,10 @@ mod tests {
         t.status_message = "Editing Pricing.svelte".into();
         assert_eq!(t.blocked_reason(), "");
         assert_eq!(t.status_detail(), "Editing Pricing.svelte");
+        assert!(!t.no_saved_resume());
+        t.keep = true;
+        assert!(t.no_saved_resume());
+        t.has_resume = true;
+        assert!(!t.no_saved_resume());
     }
 }

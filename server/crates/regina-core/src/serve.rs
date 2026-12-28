@@ -114,6 +114,15 @@ async fn run(paths: Paths, cfg: Config, cfg_err: Option<regina_proto::RpcError>,
     let _ = lock.set_len(0);
     let _ = lock.write_all(paths.socket.as_os_str().as_encoded_bytes());
     let core = Core::new(paths, cfg, cfg_err, ident);
+    let hooks_status = crate::resume_hooks::ensure_installed(
+        &crate::resume_hooks::Env::from_process(),
+        core.config.auto_resume_hooks,
+        Some(&core.paths.state),
+    );
+    if hooks_status.codex_trust_needed {
+        crate::log(&hooks_status.codex_trust_message);
+    }
+    *core.resume_hooks.lock().unwrap() = hooks_status;
     let terms = core.load_registry();
     adopt(&core, terms).await;
     look_for_previous(&core);

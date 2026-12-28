@@ -7,12 +7,26 @@
 #   scripts/agent-resume/install.sh --uninstall [claude|codex|all]
 #
 # Needs jq. Paths can be moved with AGENT_RESUME_DEST, CLAUDE_CONFIG_DIR and CODEX_HOME.
+# Set REGINA_NO_AUTO_HOOKS=1 with --auto to opt out of automatic setup.
 set -eu
 
+auto=0
 uninstall=0
-if [ "${1:-}" = --uninstall ]; then
-    uninstall=1
-    shift
+while [ $# -gt 0 ]; do
+    case "${1:-}" in
+    --auto)
+        auto=1
+        shift
+        ;;
+    --uninstall)
+        uninstall=1
+        shift
+        ;;
+    *) break ;;
+    esac
+done
+if [ "$auto" = 1 ] && [ "${REGINA_NO_AUTO_HOOKS:-0}" = 1 ]; then
+    exit 0
 fi
 which=${1:-all}
 case $which in claude | codex | all) ;; *)
@@ -88,6 +102,50 @@ edit() {
     if [ "$uninstall" = 1 ]; then echo "agent-resume: removed from $file"; else echo "agent-resume: added to $file"; fi
 }
 
+# enable_codex_hooks <config.toml>: ensure [features] hooks = true, backing up first.
+enable_codex_hooks() {
+    cfg=$1
+    if [ ! -f "$cfg" ]; then
+        mkdir -p "$(dirname "$cfg")"
+        printf '[features]\nhooks = true\n' >"$cfg.tmp.$$"
+        mv -f "$cfg.tmp.$$" "$cfg"
+        echo "agent-resume: enabled [features] hooks = true in $cfg"
+        return 0
+    fi
+    if awk '
+        /^[[:space:]]*\[features\][[:space:]]*(#.*)?$/ { in_f=1; next }
+        /^[[:space:]]*\[/ { in_f=0 }
+        in_f && /^[[:space:]]*hooks[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$/ { found=1 }
+        END { exit(found ? 0 : 1) }
+    ' "$cfg"; then
+        echo "agent-resume: $cfg already has [features] hooks = true"
+        return 0
+    fi
+    cp -p "$cfg" "$cfg.bak-agent-resume-$stamp"
+    echo "agent-resume: backup $cfg.bak-agent-resume-$stamp"
+    awk '
+        BEGIN { in_f=0; saw_f=0; wrote=0 }
+        /^[[:space:]]*\[features\][[:space:]]*(#.*)?$/ {
+            in_f=1; saw_f=1; print; next
+        }
+        /^[[:space:]]*\[/ {
+            if (in_f && !wrote) { print "hooks = true"; wrote=1 }
+            in_f=0; print; next
+        }
+        in_f && /^[[:space:]]*hooks[[:space:]]*=/ {
+            print "hooks = true"; wrote=1; next
+        }
+        { print }
+        END {
+            if (in_f && !wrote) { print "hooks = true" }
+            else if (!saw_f) { print ""; print "[features]"; print "hooks = true" }
+        }
+    ' "$cfg" >"$cfg.tmp.$$"
+    chmod "$(stat -c %a "$cfg" 2>/dev/null || stat -f %Lp "$cfg")" "$cfg.tmp.$$"
+    mv -f "$cfg.tmp.$$" "$cfg"
+    echo "agent-resume: enabled [features] hooks = true in $cfg"
+}
+
 if [ "$which" = claude ] || [ "$which" = all ]; then
     edit "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" claude
 fi
@@ -95,10 +153,7 @@ if [ "$which" = codex ] || [ "$which" = all ]; then
     codex_home=${CODEX_HOME:-$HOME/.codex}
     edit "$codex_home/hooks.json" codex
     if [ "$uninstall" = 0 ]; then
-        if ! grep -Eq '^[[:space:]]*hooks[[:space:]]*=[[:space:]]*true' "$codex_home/config.toml" 2>/dev/null; then
-            echo "agent-resume: Codex runs hooks only with this in $codex_home/config.toml:" >&2
-            printf '    [features]\n    hooks = true\n' >&2
-        fi
+        enable_codex_hooks "$codex_home/config.toml"
         echo "agent-resume: Codex runs a new or changed hook only once it is trusted: open codex and review it with /hooks"
     fi
 fi

@@ -496,6 +496,8 @@ fn workspace(w: WireWorkspace) -> Workspace {
                 last_activity_ms: t.last_activity_ms as f64,
                 cols: t.cols,
                 rows: t.rows,
+                keep: t.raw["keep"].as_bool().unwrap_or(false),
+                has_resume: t.raw["resume_state"].as_str() == Some("saved"),
             })
             .collect(),
     }

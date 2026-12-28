@@ -138,6 +138,8 @@ pub struct SessionRow {
     /// The icon of the project its folder is in, a `data:` URL ("": none, or not read): the
     /// desktop sidebar's folder groups draw it unless an agent runs there ([`crate::project_icons`]).
     pub project_icon: String,
+    /// True when this kept terminal currently has no saved resume command.
+    pub no_saved_resume: bool,
 }
 
 /// One host's machines, as its core last listed them, and the calls in flight.
@@ -180,6 +182,10 @@ struct PreviousBook {
     error: String,
     /// What the last import said.
     note: String,
+    /// Whether Codex on this host has an installed resume hook awaiting `/hooks` trust.
+    codex_trust_needed: bool,
+    /// Message explaining how to trust the Codex resume hook (`/hooks`).
+    codex_trust_message: String,
 }
 
 /// How often a running import is asked after (ms), and how long at most.
@@ -199,6 +205,28 @@ pub struct PreviousView {
     pub note: String,
     /// The last import failed: why ("" when it did not). The button tries again.
     pub error: String,
+    /// Whether Codex on this host still requires `/hooks` trust for its resume hook.
+    pub codex_trust_needed: bool,
+    /// Clear user-facing notice telling the owner to run `/hooks` in Codex.
+    pub codex_trust_message: String,
+}
+
+/// Whether `server.status` reports that Codex requires `/hooks` trust for its resume hook.
+pub fn codex_trust_status(status_json: &str) -> (bool, String) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(status_json) else {
+        return (false, String::new());
+    };
+    let needed = v["resume_hooks"]["codex_trust_needed"].as_bool().unwrap_or(false);
+    let msg = if needed {
+        v["resume_hooks"]["codex_trust_message"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Codex resume hook is installed. Open Codex and run /hooks to trust it.")
+            .to_string()
+    } else {
+        String::new()
+    };
+    (needed, msg)
 }
 
 /// The previous state folder a `server.status` answer offers, if any.
@@ -1757,6 +1785,8 @@ impl AppCore {
                 busy: b.importing.is_some() || b.started_at > 0.0,
                 note: b.note.clone(),
                 error: b.error.clone(),
+                codex_trust_needed: b.codex_trust_needed,
+                codex_trust_message: b.codex_trust_message.clone(),
             },
             None => PreviousView::default(),
         }
@@ -1815,6 +1845,9 @@ impl AppCore {
             // An older core (or an error) offers nothing.
             let text = result.as_ref().ok();
             b.path = text.and_then(|t| previous_path(t)).unwrap_or_default();
+            let (codex_trust_needed, codex_trust_message) = text.map(|t| codex_trust_status(t)).unwrap_or_default();
+            b.codex_trust_needed = codex_trust_needed;
+            b.codex_trust_message = codex_trust_message;
             let (running, error) = text.map(|t| import_status(t)).unwrap_or_default();
             b.error = error;
             if b.started_at > 0.0 && !running && !b.error.is_empty() {
@@ -2386,6 +2419,7 @@ impl AppCore {
             program: t.shown(),
             agent: t.is_agent(),
             project_icon: String::new(),
+            no_saved_resume: t.no_saved_resume(),
         }
     }
 
@@ -4076,6 +4110,24 @@ mod tests {
         a.previous.get_mut("demostudio").unwrap().status = Some(10);
         assert!(a.previous_answer("demostudio", 10, &Ok(r#"{"previous_state":{"path":"/s/p"},"importing":{"from":"/s/p"}}"#.into())));
         assert!(a.previous_state("demostudio").busy);
+    }
+
+    #[test]
+    fn server_status_surfaces_codex_hook_trust_notice() {
+        let mut a = demo_app();
+        a.previous.entry("demostudio".into()).or_default().status = Some(11);
+        let resp = r#"{"resume_hooks":{"auto_enabled":true,"codex_trust_needed":true,"codex_trust_message":"Codex resume hook is installed. Open Codex and run /hooks to trust it."}}"#;
+        assert!(a.previous_answer("demostudio", 11, &Ok(resp.into())));
+        let v = a.previous_state("demostudio");
+        assert!(v.codex_trust_needed);
+        assert!(v.codex_trust_message.contains("/hooks"));
+
+        a.previous.entry("demostudio".into()).or_default().status = Some(12);
+        let trusted = r#"{"resume_hooks":{"auto_enabled":true,"codex_trust_needed":false,"codex_trust_message":""}}"#;
+        assert!(a.previous_answer("demostudio", 12, &Ok(trusted.into())));
+        let v = a.previous_state("demostudio");
+        assert!(!v.codex_trust_needed);
+        assert!(v.codex_trust_message.is_empty());
     }
 
     #[test]
