@@ -494,6 +494,7 @@ fn section(w: WorkspaceSection, tree: &str) -> Section {
                 logo_tint: r.program.tint,
                 agent: r.agent,
                 project_icon: r.project_icon,
+                no_saved_resume: r.no_saved_resume,
             })
             .collect(),
     }
@@ -1137,7 +1138,7 @@ fn placeholder(source: &str) -> Option<Value> {
         .to_value(),
         "hosts" | "diagnostics" | "logs" | "downloadReady" => Value::list(vec![]),
         "machines" => MachineList { connected: false, listed: false, error: String::new(), note: String::new(), busy: false, rows: vec![] }.to_value(),
-        "previousState" => PreviousState { offered: false, path: String::new(), busy: false, note: String::new(), error: String::new() }.to_value(),
+        "previousState" => PreviousState { offered: false, path: String::new(), busy: false, note: String::new(), error: String::new(), codex_trust_needed: false, codex_trust_message: String::new() }.to_value(),
         "agentThemeRows" | "telegramLive" => Value::list(vec![]),
         "telegramLink" => tg_link_empty(false),
         "telegramGeneral" => tg_general_empty(false),
@@ -1348,7 +1349,7 @@ impl Regina {
                 core.set_demo(flag(args, 2));
                 core.tick(number(args, 1));
                 let v = core.previous_state(&text(args, 0));
-                PreviousState { offered: v.offered, path: v.path, busy: v.busy, note: v.note, error: v.error }.to_value()
+                PreviousState { offered: v.offered, path: v.path, busy: v.busy, note: v.note, error: v.error, codex_trust_needed: v.codex_trust_needed, codex_trust_message: v.codex_trust_message }.to_value()
             }
             // Settings > Themes > Agents (docs/agent-theme.md): (on, themeNow, themeScopes). regina-app tells each
             // connected host's core the light or dark of that host's theme, or to put its agents back when off.

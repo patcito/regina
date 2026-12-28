@@ -121,6 +121,7 @@ pub async fn status(ctx: &Ctx) -> RpcResult {
     if let Some(e) = crate::previous::import_error(&core.paths.state) {
         r["import_error"] = e;
     }
+    r["resume_hooks"] = core.resume_hooks.lock().unwrap().api();
     Ok(r)
 }
 

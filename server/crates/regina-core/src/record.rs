@@ -240,8 +240,56 @@ impl Record {
         if !self.activity.is_empty() {
             o.insert("activity".into(), self.activity.api());
         }
+        if let Some(rs) = self.resume_state() {
+            o.insert("resume_state".into(), json!(rs));
+        }
         self.commands.api_into(o);
         v
+    }
+
+    /// Fallback resume command for interactive agents (`kimi`, `opencode`,
+    /// `antigravity`/`agy`, `dsh-tui`/`deesh`) inferred from foreground or
+    /// launch argv when no OSC 7577 record was reported.
+    pub fn detected_agent_resume(&self) -> Option<(Vec<String>, String)> {
+        let fg_cwd = self
+            .foreground
+            .as_ref()
+            .and_then(|f| f["cwd"].as_str())
+            .filter(|s| !s.is_empty());
+        let cwd = fg_cwd
+            .or(self.last_cwd.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or(&self.cwd);
+        let fg_argv: Option<Vec<String>> = self.foreground.as_ref().and_then(|f| {
+            f["argv"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>())
+                .filter(|v| !v.is_empty())
+        });
+        for candidate in [fg_argv.as_deref(), self.last_foreground_argv.as_deref(), Some(self.argv.as_slice())] {
+            if let Some(argv) = candidate
+                && let Some(res) = crate::resume::detect_agent_resume(argv, cwd)
+            {
+                return Some(res);
+            }
+        }
+        None
+    }
+
+    /// Safe API summary of a kept terminal's resume availability: `"saved"`
+    /// when a verified OSC 7577 record or supported interactive agent can be
+    /// resumed, `"none"` when a kept terminal has no saved resume, or `None`
+    /// for non-kept terminals. Never exposes tokens or raw secrets.
+    pub fn resume_state(&self) -> Option<&'static str> {
+        if !self.keep {
+            return None;
+        }
+        if self.resume.as_ref().and_then(crate::resume::Saved::command).is_some()
+            || self.detected_agent_resume().is_some()
+        {
+            Some("saved")
+        } else {
+            Some("none")
+        }
     }
 
     /// The status word (`working`, ...), or None.
@@ -440,5 +488,30 @@ mod tests {
         let mut hook = Record { state: "live".into(), untouched: true, hook_busy: true, ..Default::default() };
         hook.touch();
         assert!(hook.typed_busy && !hook.untouched);
+    }
+
+    #[test]
+    fn resume_state_surfaces_missing_and_saved_resume_without_leaking_secrets() {
+        let non_kept = Record { state: "live".into(), keep: false, ..Default::default() };
+        assert_eq!(non_kept.resume_state(), None);
+        assert!(non_kept.api().get("resume_state").is_none());
+
+        let mut kept = Record { state: "live".into(), keep: true, cwd: "/w".into(), argv: vec!["/bin/zsh".into()], ..Default::default() };
+        assert_eq!(kept.resume_state(), Some("none"));
+        assert_eq!(kept.api()["resume_state"], "none");
+
+        kept.foreground = Some(json!({"name": "kimi", "argv": ["kimi", "--yolo"], "cwd": "/w"}));
+        assert_eq!(kept.resume_state(), Some("saved"));
+        assert_eq!(kept.api()["resume_state"], "saved");
+
+        let mut hooked = Record { state: "live".into(), keep: true, cwd: "/w".into(), ..Default::default() };
+        hooked.resume.get_or_insert_default().set_token("secret-token-1234567890".into());
+        assert_eq!(hooked.resume_state(), Some("none"));
+        hooked.resume.as_mut().unwrap().set_command(vec!["claude".into(), "--resume".into(), "s1".into()], "/w".into(), 10);
+        assert_eq!(hooked.resume_state(), Some("saved"));
+        let api = hooked.api();
+        assert_eq!(api["resume_state"], "saved");
+        assert!(api.get("resume").is_none());
+        assert!(!api.to_string().contains("secret-token"));
     }
 }

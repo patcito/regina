@@ -59,6 +59,9 @@ pub struct Config {
     /// The Telegram bridge (docs/telegram-bridge.md). `telegram = false`
     /// turns it off for good on this machine: no app can turn it back on.
     pub telegram: bool,
+    /// Automatically install and update Claude Code and Codex resume hooks
+    /// on install/update and core startup (on by default; explicit opt-out).
+    pub auto_resume_hooks: bool,
 }
 
 fn env_ms(name: &str, default: u64) -> u64 {
@@ -89,6 +92,7 @@ impl Default for Config {
             resume_rules: Vec::new(),
             agent_signals: true,
             telegram: true,
+            auto_resume_hooks: true,
         }
     }
 }
@@ -200,6 +204,9 @@ impl Config {
         }
         if let Some(v) = bool_of("telegram")? {
             c.telegram = v;
+        }
+        if let Some(v) = bool_of("auto_resume_hooks")? {
+            c.auto_resume_hooks = v;
         }
         if let Some(v) = secs_of("notes_quiet")? {
             c.notes_quiet_ms = v;

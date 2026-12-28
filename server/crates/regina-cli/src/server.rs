@@ -26,6 +26,13 @@ pub fn human_status(v: &Value) -> String {
     if let Some(p) = v["previous_state"]["path"].as_str() {
         s.push_str(&format!("\nyour previous server's state is at {p}: rgn migrate --auto imports it (its programs keep running)"));
     }
+    if v["resume_hooks"]["codex_trust_needed"].as_bool() == Some(true) {
+        let msg = v["resume_hooks"]["codex_trust_message"]
+            .as_str()
+            .filter(|m| !m.is_empty())
+            .unwrap_or("Codex resume hook is installed. Open Codex and run /hooks to trust it.");
+        s.push_str(&format!("\nresume hooks: {msg}"));
+    }
     s
 }
 
@@ -84,5 +91,43 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
         }
         "" => Err(usage("'rgn server' requires a subcommand: start, stop, status or restart")),
         s => Err(usage(format!("unrecognized subcommand '{s}'"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::human_status;
+    use serde_json::json;
+
+    #[test]
+    fn human_status_surfaces_codex_hook_trust_notice() {
+        let base = json!({
+            "core": {"id": "abcdef1234", "name": "box"},
+            "pid": 42,
+            "uptime_ms": 5000,
+            "live": 1,
+            "finished": 0,
+            "resume_hooks": {
+                "auto_enabled": true,
+                "codex_trust_needed": true,
+                "codex_trust_message": "Codex resume hook is installed. Open Codex and run /hooks to trust it."
+            }
+        });
+        let out = human_status(&base);
+        assert!(out.contains("/hooks"), "{out}");
+
+        let trusted = json!({
+            "core": {"id": "abcdef1234", "name": "box"},
+            "pid": 42,
+            "uptime_ms": 5000,
+            "live": 1,
+            "finished": 0,
+            "resume_hooks": {
+                "auto_enabled": true,
+                "codex_trust_needed": false,
+                "codex_trust_message": ""
+            }
+        });
+        assert!(!human_status(&trusted).contains("/hooks"));
     }
 }

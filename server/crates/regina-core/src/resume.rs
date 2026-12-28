@@ -248,6 +248,371 @@ pub(crate) fn owned_descendant(pid: i32, root: i64) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectedAgent {
+    Kimi,
+    Opencode,
+    Antigravity,
+    DshTui,
+}
+
+fn prog_base(arg: &str) -> &str {
+    let base = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
+    base.strip_suffix(".exe").unwrap_or(base)
+}
+
+fn valid_session_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+fn match_agent(argv: &[String]) -> Option<(DetectedAgent, String, &[String])> {
+    let first = argv.first()?.as_str();
+    let base = prog_base(first);
+    let keep_prog = |fallback: &str| {
+        if first.contains('/') || first.contains('\\') {
+            first.to_string()
+        } else {
+            fallback.to_string()
+        }
+    };
+    match base {
+        "kimi" | "kimi-code" => return Some((DetectedAgent::Kimi, keep_prog("kimi"), &argv[1..])),
+        "opencode" => return Some((DetectedAgent::Opencode, keep_prog("opencode"), &argv[1..])),
+        "agy" | "antigravity" => return Some((DetectedAgent::Antigravity, keep_prog(base), &argv[1..])),
+        "dsh-tui" | "deesh" => return Some((DetectedAgent::DshTui, keep_prog(base), &argv[1..])),
+        _ => {}
+    }
+    if matches!(base, "node" | "bun")
+        && let Some(script) = argv.get(1)
+    {
+        let sbase = prog_base(script);
+        let stem = sbase
+            .strip_suffix(".ts")
+            .or_else(|| sbase.strip_suffix(".js"))
+            .or_else(|| sbase.strip_suffix(".mjs"))
+            .or_else(|| sbase.strip_suffix(".cjs"))
+            .unwrap_or(sbase);
+        return match stem {
+            "dsh-tui" => Some((DetectedAgent::DshTui, "dsh-tui".into(), &argv[2..])),
+            "deesh" => Some((DetectedAgent::DshTui, "deesh".into(), &argv[2..])),
+            "kimi" | "kimi-code" => Some((DetectedAgent::Kimi, "kimi".into(), &argv[2..])),
+            "opencode" => Some((DetectedAgent::Opencode, "opencode".into(), &argv[2..])),
+            "agy" | "antigravity" => Some((DetectedAgent::Antigravity, "agy".into(), &argv[2..])),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Synthesizes a resume command for interactive agents that do not emit
+/// OSC 7577 hooks (`kimi`, `opencode`, `antigravity`/`agy`, `dsh-tui`/`deesh`).
+///
+/// Only allowlisted flags are copied from the original invocation so a resumed
+/// process never gains more permissions than the original run. Non-interactive
+/// subcommands and print/prompt invocations return `None`.
+pub fn detect_agent_resume(argv: &[String], cwd: &str) -> Option<(Vec<String>, String)> {
+    let (agent, program, args) = match_agent(argv)?;
+    let mut out = vec![program];
+    let mut session_id: Option<String> = None;
+    let mut positional = 0usize;
+    let mut i = 0usize;
+    let mut dsh_resume_subcmd = false;
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        match agent {
+            DetectedAgent::Kimi => match a {
+                "-p" | "--prompt" | "--stdin" | "--file" | "--output-format" | "-h" | "--help" | "-V" | "--version" => return None,
+                s if s.starts_with("--prompt=") || s.starts_with("--file=") || s.starts_with("--output-format=") => return None,
+                "-y" | "--yolo" | "--auto" | "--plan" => out.push(a.to_string()),
+                "-m" | "--model" | "--skills-dir" | "--add-dir" => {
+                    if let Some(v) = args.get(i + 1) {
+                        out.push(a.to_string());
+                        out.push(v.clone());
+                        i += 1;
+                    }
+                }
+                s if s.starts_with("--model=") || s.starts_with("--skills-dir=") || s.starts_with("--add-dir=") => {
+                    out.push(a.to_string());
+                }
+                "-S" | "--session" => {
+                    if let Some(v) = args.get(i + 1)
+                        && !v.starts_with('-')
+                    {
+                        if valid_session_id(v) {
+                            session_id = Some(v.clone());
+                        }
+                        i += 1;
+                    }
+                }
+                s if s.starts_with("--session=") => {
+                    let v = &s["--session=".len()..];
+                    if valid_session_id(v) {
+                        session_id = Some(v.to_string());
+                    }
+                }
+                // `--agent` / `--agent-file` cannot be combined with `--session`/`--continue`.
+                "--agent" | "--agent-file" => {
+                    i += 1;
+                }
+                "-c" | "--continue" => {}
+                s if s.starts_with("--agent=") || s.starts_with("--agent-file=") => {}
+                s if !s.starts_with('-') => {
+                    positional += 1;
+                    if positional == 1
+                        && matches!(
+                            s,
+                            "export"
+                                | "fork"
+                                | "provider"
+                                | "session"
+                                | "acp"
+                                | "web"
+                                | "rc"
+                                | "remote"
+                                | "login"
+                                | "doctor"
+                                | "vis"
+                                | "install-desktop"
+                                | "app"
+                                | "migrate"
+                                | "import-sessions"
+                                | "upgrade"
+                                | "update"
+                                | "help"
+                        )
+                    {
+                        return None;
+                    }
+                }
+                _ => {}
+            },
+            DetectedAgent::Opencode => match a {
+                "--prompt" | "-h" | "--help" | "-v" | "--version" => return None,
+                s if s.starts_with("--prompt=") => return None,
+                "--standalone" | "--auto" => out.push(a.to_string()),
+                "--server" | "-m" | "--model" | "--agent" => {
+                    if let Some(v) = args.get(i + 1) {
+                        out.push(a.to_string());
+                        out.push(v.clone());
+                        i += 1;
+                    }
+                }
+                s if s.starts_with("--server=") || s.starts_with("--model=") || s.starts_with("--agent=") => {
+                    out.push(a.to_string());
+                }
+                "-s" | "--session" => {
+                    if let Some(v) = args.get(i + 1) {
+                        if valid_session_id(v) {
+                            session_id = Some(v.clone());
+                        }
+                        i += 1;
+                    }
+                }
+                s if s.starts_with("--session=") => {
+                    let v = &s["--session=".len()..];
+                    if valid_session_id(v) {
+                        session_id = Some(v.to_string());
+                    }
+                }
+                "-c" | "--continue" => {}
+                s if !s.starts_with('-') => {
+                    positional += 1;
+                    if positional == 1 {
+                        if s == "mini" {
+                            out.push("mini".into());
+                        } else if matches!(
+                            s,
+                            "upgrade"
+                                | "update"
+                                | "uninstall"
+                                | "acp"
+                                | "api"
+                                | "debug"
+                                | "auth"
+                                | "mcp"
+                                | "plugin"
+                                | "models"
+                                | "stats"
+                                | "run"
+                                | "session"
+                                | "service"
+                                | "reload"
+                                | "pair"
+                                | "serve"
+                        ) {
+                            return None;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            DetectedAgent::Antigravity => match a {
+                "-p" | "--print" | "--prompt" | "-i" | "--prompt-interactive" | "--input-format" | "--output-format" | "-h" | "--help" | "-V" | "--version" => {
+                    return None;
+                }
+                s if s.starts_with("--print=")
+                    || s.starts_with("--prompt=")
+                    || s.starts_with("--prompt-interactive=")
+                    || s.starts_with("--input-format=")
+                    || s.starts_with("--output-format=") =>
+                {
+                    return None;
+                }
+                "--dangerously-skip-permissions" | "--sandbox" | "--remote-agent" | "--remote-control" => {
+                    out.push(a.to_string());
+                }
+                "--add-dir" | "--agent" | "--effort" | "--mode" | "--model" | "--project" | "--settings" => {
+                    if let Some(v) = args.get(i + 1) {
+                        out.push(a.to_string());
+                        out.push(v.clone());
+                        i += 1;
+                    }
+                }
+                s if s.starts_with("--add-dir=")
+                    || s.starts_with("--agent=")
+                    || s.starts_with("--effort=")
+                    || s.starts_with("--mode=")
+                    || s.starts_with("--model=")
+                    || s.starts_with("--project=")
+                    || s.starts_with("--settings=") =>
+                {
+                    out.push(a.to_string());
+                }
+                "-r" | "--resume" | "--conversation" => {
+                    if let Some(v) = args.get(i + 1) {
+                        if valid_session_id(v) {
+                            session_id = Some(v.clone());
+                        }
+                        i += 1;
+                    }
+                }
+                s if s.starts_with("--resume=") => {
+                    let v = &s["--resume=".len()..];
+                    if valid_session_id(v) {
+                        session_id = Some(v.to_string());
+                    }
+                }
+                s if s.starts_with("--conversation=") => {
+                    let v = &s["--conversation=".len()..];
+                    if valid_session_id(v) {
+                        session_id = Some(v.to_string());
+                    }
+                }
+                "-c" | "--continue" | "--new-project" => {}
+                s if !s.starts_with('-') => {
+                    positional += 1;
+                    if positional == 1
+                        && matches!(
+                            s,
+                            "acp"
+                                | "agent"
+                                | "agents"
+                                | "changelog"
+                                | "conversations"
+                                | "help"
+                                | "install"
+                                | "login"
+                                | "logout"
+                                | "mcp"
+                                | "mic-serve"
+                                | "models"
+                                | "plugin"
+                                | "plugins"
+                                | "remote-control"
+                                | "update"
+                                | "usage"
+                        )
+                    {
+                        return None;
+                    }
+                }
+                _ => {}
+            },
+            DetectedAgent::DshTui => match a {
+                "--list-sessions" | "--json" | "-h" | "--help" | "-v" | "--version" => return None,
+                "--mock" | "--no-detach" | "--spawn" => out.push(a.to_string()),
+                "--url" | "--token" | "--bin" | "--profile" | "--cwd" | "--workspace" | "--provider" | "--model" | "--dsh-home" | "--patch" => {
+                    if let Some(v) = args.get(i + 1) {
+                        out.push(a.to_string());
+                        out.push(v.clone());
+                        i += 1;
+                    }
+                }
+                s if s.starts_with("--url=")
+                    || s.starts_with("--token=")
+                    || s.starts_with("--bin=")
+                    || s.starts_with("--profile=")
+                    || s.starts_with("--cwd=")
+                    || s.starts_with("--workspace=")
+                    || s.starts_with("--provider=")
+                    || s.starts_with("--model=")
+                    || s.starts_with("--dsh-home=")
+                    || s.starts_with("--patch=") =>
+                {
+                    out.push(a.to_string());
+                }
+                "--session" => {
+                    if let Some(v) = args.get(i + 1) {
+                        if valid_session_id(v) {
+                            session_id = Some(v.clone());
+                        }
+                        i += 1;
+                    }
+                }
+                s if s.starts_with("--session=") => {
+                    let v = &s["--session=".len()..];
+                    if valid_session_id(v) {
+                        session_id = Some(v.to_string());
+                    }
+                }
+                "-c" | "--continue" | "--latest" | "--resume" => {}
+                s if !s.starts_with('-') => {
+                    positional += 1;
+                    if positional == 1 {
+                        if s == "resume" {
+                            dsh_resume_subcmd = true;
+                        } else if matches!(s, "sessions" | "ls" | "daemon") {
+                            return None;
+                        }
+                    } else if positional == 2 && dsh_resume_subcmd && valid_session_id(s) {
+                        session_id = Some(s.to_string());
+                    }
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+
+    match (agent, session_id) {
+        (DetectedAgent::Kimi, Some(sid)) | (DetectedAgent::Opencode, Some(sid)) => {
+            out.push("--session".into());
+            out.push(sid);
+        }
+        (DetectedAgent::Antigravity, Some(sid)) => {
+            out.push("--resume".into());
+            out.push(sid);
+        }
+        (DetectedAgent::DshTui, Some(sid)) => {
+            out.push("--session".into());
+            out.push(sid);
+            out.push("--resume".into());
+        }
+        (_, None) => {
+            out.push("--continue".into());
+        }
+    }
+
+    Some((out, cwd.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -404,5 +769,71 @@ mod tests {
         assert!(!super::owner_gone(&mut gone, true, t0 + Duration::from_secs(1)), "back (a new report): reset");
         assert!(!super::owner_gone(&mut gone, false, t0 + Duration::from_secs(3)));
         assert!(super::owner_gone(&mut gone, false, t0 + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn detects_kimi_opencode_antigravity_and_dsh_tui_resume() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // kimi: interactive with safe flags, explicit session, and non-interactive rejection.
+        assert_eq!(
+            super::detect_agent_resume(&s(&["kimi", "--yolo", "--model", "k2", "--agent", "custom"]), "/w"),
+            Some((s(&["kimi", "--yolo", "--model", "k2", "--continue"]), "/w".into()))
+        );
+        assert_eq!(
+            super::detect_agent_resume(&s(&["/usr/local/bin/kimi", "-S", "sess_123"]), "/w"),
+            Some((s(&["/usr/local/bin/kimi", "--session", "sess_123"]), "/w".into()))
+        );
+        assert_eq!(super::detect_agent_resume(&s(&["kimi", "-p", "hi"]), "/w"), None);
+        assert_eq!(super::detect_agent_resume(&s(&["kimi", "session", "list"]), "/w"), None);
+
+        // opencode: interactive, explicit session, mini mode, and non-interactive rejection.
+        assert_eq!(
+            super::detect_agent_resume(&s(&["opencode", "--auto", "--server", "http://127.0.0.1:4096"]), "/w"),
+            Some((s(&["opencode", "--auto", "--server", "http://127.0.0.1:4096", "--continue"]), "/w".into()))
+        );
+        assert_eq!(
+            super::detect_agent_resume(&s(&["opencode", "-s", "oc-9"]), "/w"),
+            Some((s(&["opencode", "--session", "oc-9"]), "/w".into()))
+        );
+        assert_eq!(
+            super::detect_agent_resume(&s(&["opencode", "mini"]), "/w"),
+            Some((s(&["opencode", "mini", "--continue"]), "/w".into()))
+        );
+        assert_eq!(super::detect_agent_resume(&s(&["opencode", "run", "hello"]), "/w"), None);
+        assert_eq!(super::detect_agent_resume(&s(&["opencode", "--prompt", "hi"]), "/w"), None);
+
+        // antigravity / agy: interactive, explicit conversation/resume id, and non-interactive rejection.
+        assert_eq!(
+            super::detect_agent_resume(&s(&["agy", "--dangerously-skip-permissions", "--model", "pro"]), "/w"),
+            Some((s(&["agy", "--dangerously-skip-permissions", "--model", "pro", "--continue"]), "/w".into()))
+        );
+        assert_eq!(
+            super::detect_agent_resume(&s(&["antigravity", "--conversation=conv_42"]), "/w"),
+            Some((s(&["antigravity", "--resume", "conv_42"]), "/w".into()))
+        );
+        assert_eq!(super::detect_agent_resume(&s(&["agy", "-p", "hi"]), "/w"), None);
+        assert_eq!(super::detect_agent_resume(&s(&["agy", "conversations", "list"]), "/w"), None);
+
+        // dsh-tui / deesh: direct binary, node wrapper, resume subcommand, and non-interactive rejection.
+        assert_eq!(
+            super::detect_agent_resume(&s(&["dsh-tui", "--provider", "deepseek-official", "--model", "r1"]), "/w"),
+            Some((s(&["dsh-tui", "--provider", "deepseek-official", "--model", "r1", "--continue"]), "/w".into()))
+        );
+        assert_eq!(
+            super::detect_agent_resume(&s(&["node", "/home/u/deepshell/bin/deesh.ts", "resume", "dsh-7"]), "/w"),
+            Some((s(&["deesh", "--session", "dsh-7", "--resume"]), "/w".into()))
+        );
+        assert_eq!(
+            super::detect_agent_resume(&s(&["dsh-tui", "--session", "dsh-8", "--resume"]), "/w"),
+            Some((s(&["dsh-tui", "--session", "dsh-8", "--resume"]), "/w".into()))
+        );
+        assert_eq!(super::detect_agent_resume(&s(&["dsh-tui", "sessions"]), "/w"), None);
+        assert_eq!(super::detect_agent_resume(&s(&["deesh", "daemon", "status"]), "/w"), None);
+
+        // Claude, Codex, and shells do not synthesize fallback resume commands (Claude/Codex use hooks).
+        assert_eq!(super::detect_agent_resume(&s(&["claude"]), "/w"), None);
+        assert_eq!(super::detect_agent_resume(&s(&["codex"]), "/w"), None);
+        assert_eq!(super::detect_agent_resume(&s(&["/bin/zsh"]), "/w"), None);
     }
 }

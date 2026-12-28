@@ -134,6 +134,8 @@ pub fn main(argv: Vec<std::ffi::OsString>) -> i32 {
             return 0;
         }
         Some("__resume") => return resume::main(&args[1..]),
+        Some("__hook") => return regina_core::resume_hooks::run_hook_cli(&args[1..]),
+        Some("__install-hooks") => return install_hooks_cmd(),
         #[cfg(windows)]
         Some("__setup") => return setup::main(&args[1..]),
         #[cfg(windows)]
@@ -172,6 +174,17 @@ pub fn main(argv: Vec<std::ffi::OsString>) -> i32 {
 /// stdout is piped, or the word `--json` appears anywhere.
 pub fn json_errors(piped: bool, args: &[String]) -> bool {
     piped || args.iter().any(|a| a == "--json")
+}
+
+fn install_hooks_cmd() -> i32 {
+    let (config, _) = config::load_lenient(&config_path());
+    let state_dir = Paths::resolve(config.socket.as_deref()).ok().map(|p| p.state);
+    let env = regina_core::resume_hooks::Env::from_process();
+    let status = regina_core::resume_hooks::ensure_installed(&env, config.auto_resume_hooks, state_dir.as_deref());
+    if status.codex_trust_needed {
+        eprintln!("rgn: {}", status.codex_trust_message);
+    }
+    0
 }
 
 fn config_path() -> std::path::PathBuf {

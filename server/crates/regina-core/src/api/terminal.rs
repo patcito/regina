@@ -462,19 +462,37 @@ pub async fn refresh_foreground(t: &Arc<Term>) -> Option<Value> {
     };
     let pg = holder.foreground(t.num).await;
     let fg = if pg > 0 { crate::platform::process_facts(pg) } else { None };
-    let changed = {
+    let (changed, dirty, resume_state_changed) = {
         let mut st = t.lock();
-        if let Some(f) = &fg
-            && let Some(c) = f["cwd"].as_str()
-        {
-            st.rec.last_cwd = Some(c.to_string());
+        let prev_rs = st.rec.resume_state();
+        let mut fg_argv_changed = false;
+        if let Some(f) = &fg {
+            if let Some(c) = f["cwd"].as_str() {
+                st.rec.last_cwd = Some(c.to_string());
+            }
+            if let Some(argv) = f["argv"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>())
+                .filter(|v| !v.is_empty())
+                && st.rec.last_foreground_argv.as_ref() != Some(&argv)
+            {
+                st.rec.last_foreground_argv = Some(argv);
+                fg_argv_changed = st.rec.keep;
+            }
         }
         let ch = st.rec.foreground != fg;
         st.rec.foreground = fg.clone();
-        ch
+        let next_rs = st.rec.resume_state();
+        (ch, fg_argv_changed, (prev_rs != next_rs).then_some(next_rs))
     };
     if changed {
         t.emit("foreground", fg.clone().unwrap_or(Value::Null));
+    }
+    if let Some(rs) = resume_state_changed {
+        t.emit("resume_state", json!({"resume_state": rs}));
+    }
+    if dirty && let Some(c) = t.core() {
+        c.dirty();
     }
     fg
 }
@@ -587,14 +605,17 @@ pub async fn rm(ctx: &Ctx, p: &Value) -> RpcResult {
 pub async fn keep(ctx: &Ctx, p: &Value) -> RpcResult {
     let t = target(ctx, p)?;
     let on = p.get("keep").and_then(Value::as_bool).ok_or_else(|| RpcError::invalid("keep must be true or false"))?;
-    let changed = {
+    if on {
+        refresh_foreground(&t).await;
+    }
+    let (changed, rs) = {
         let mut st = t.lock();
         let c = st.rec.keep != on;
         st.rec.keep = on;
-        c
+        (c, st.rec.resume_state())
     };
     if changed {
-        t.emit("keep", json!({"keep": on}));
+        t.emit("keep", json!({"keep": on, "resume_state": rs}));
     }
     ctx.core.save().await;
     Ok(t.api())
