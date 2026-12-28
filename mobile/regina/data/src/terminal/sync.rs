@@ -473,6 +473,9 @@ pub fn idle_step(now: Instant) -> (Vec<Unit>, Option<Instant>) {
         let paused = paused_until(&r);
         let due = |e: &super::Entry| e.session.next_sync_deadline().map(|d| paused.map_or(d, |p| d.max(p)));
         for (key, e) in r.sessions.iter_mut() {
+            if e.session.hold_deadline().is_some_and(|d| d <= now) && e.session.tick(now).frame {
+                units.push(Unit { key: key.clone(), span: "hold", ..Unit::default() });
+            }
             if due(e).is_some_and(|d| d <= now) {
                 let t0 = Instant::now();
                 let before = e.session.work();
@@ -490,7 +493,7 @@ pub fn idle_step(now: Instant) -> (Vec<Unit>, Option<Instant>) {
                     }
                 }
             }
-            if let Some(d) = due(e) {
+            for d in [due(e), e.session.hold_deadline()].into_iter().flatten() {
                 next = Some(next.map_or(d, |n| n.min(d)));
             }
         }

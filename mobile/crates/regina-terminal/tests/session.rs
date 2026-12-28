@@ -9,7 +9,7 @@ use regina_echo::{FLAG_ECHO, FLAG_ICANON, PredictionMode};
 use regina_frame::frame::modes;
 use regina_frame::msg::{KeyAction, Msg, SelectUnit, mods};
 use regina_frame::{Attrs, CursorShape, Frame, Rgb};
-use regina_terminal::{MAX_HOLD, RecordingLink, Sent, Settings, StreamEvent, TerminalSession};
+use regina_terminal::{CLEAR_HOLD, MAX_HOLD, RecordingLink, Sent, Settings, StreamEvent, TerminalSession};
 
 /// What bash's line editor leaves the PTY in while it reads a line.
 const RAW: u8 = 0;
@@ -1615,4 +1615,103 @@ fn focus_loss_clears_pending_osc52_clipboard_write() {
     assert!(s.is_focused());
     data(&mut s, b"\x1b]52;c;ZnJlc2g=\x07", now);
     assert_eq!(s.take_clipboard_write().as_deref(), Some("fresh"));
+}
+
+#[test]
+fn codex_alt_screen_clear_before_sync_redraw_never_flashes_blank() {
+    // Reproduces Codex CLI's alt-screen render sequence across split TCP/PTY reads:
+    // an unsynchronized `ESC [ 1 ; 1 H ESC [ J` arrives before `ESC [ ? 2026 h` + redraw.
+    let mut s = session(40, 6);
+    let t0 = Instant::now();
+    data(&mut s, b"\x1b[?1049h\x1b[1;1HOpenAI Codex\x1b[5;1H> prompt", t0);
+    assert_eq!(s.frame().row_text(0), "OpenAI Codex");
+
+    // Chunk 1: unsynchronized full-screen clear (Codex's terminal.clear()).
+    data(&mut s, b"\x1b[1;1H\x1b[J", t0 + Duration::from_millis(1));
+    assert_eq!(s.frame().row_text(0), "OpenAI Codex", "must not flash blank after clear");
+
+    // Chunk 2: title spinner update while screen is still blank.
+    data(&mut s, b"\x1b]0;\xe2\xa0\x8b project\x07", t0 + Duration::from_millis(2));
+    assert_eq!(s.frame().row_text(0), "OpenAI Codex", "title update must not drop held frame");
+
+    // Chunk 3: second clear before synchronized redraw begins.
+    data(&mut s, b"\x1b[1;1H\x1b[J", t0 + Duration::from_millis(3));
+    assert_eq!(s.frame().row_text(0), "OpenAI Codex", "repeated clear must keep last non-blank frame");
+
+    // Chunk 4: synchronized redraw opens while the underlying grid is blank.
+    data(&mut s, b"\x1b[?2026h\x1b[?25l", t0 + Duration::from_millis(4));
+    assert_eq!(s.frame().row_text(0), "OpenAI Codex", "opening mode 2026 must preserve pre-clear frame");
+
+    // Chunk 5: partial redraw inside mode 2026.
+    data(&mut s, b"\x1b[1;1HOpenAI Codex v2", t0 + Duration::from_millis(5));
+    assert_eq!(s.frame().row_text(0), "OpenAI Codex", "partial sync frame stays held");
+
+    // Chunk 6: rest of redraw + end synchronized update.
+    data(&mut s, b"\x1b[5;1H> updated\x1b[?25h\x1b[?2026l", t0 + Duration::from_millis(6));
+    let f = s.frame();
+    assert_eq!(f.row_text(0), "OpenAI Codex v2");
+    assert_eq!(f.row_text(4), "> updated");
+}
+
+#[test]
+fn codex_inline_clear_and_sync_open_in_same_chunk_never_flashes_blank() {
+    // Reproduces Codex CLI's inline-mode sequence where `ESC [ 2 J ESC [ 3 J` precedes
+    // `ESC [ ? 2026 h` in the very same read chunk, followed by the redraw in later chunks.
+    let mut s = session(40, 6);
+    let t0 = Instant::now();
+    data(&mut s, b"OpenAI Codex\r\n> existing line", t0);
+    assert_eq!(s.frame().row_text(0), "OpenAI Codex");
+
+    // Clear + open sync update in one chunk (no closing `ESC [ ? 2026 l` yet).
+    data(&mut s, b"\x1b[2J\x1b[3J\x1b[2J\x1b[3J\x1b[?2026h", t0 + Duration::from_millis(1));
+    assert_eq!(s.frame().row_text(0), "OpenAI Codex", "must hold pre-clear frame, not blank post-clear grid");
+
+    // Erase-below and partial content while mode 2026 is active.
+    data(&mut s, b"\x1b[1;1H\x1b[J\x1b[1;1HNew frame", t0 + Duration::from_millis(2));
+    assert_eq!(s.frame().row_text(0), "OpenAI Codex", "still held until mode 2026 closes");
+
+    // Sync update closes: new content appears atomically.
+    data(&mut s, b"\r\n> next\x1b[?2026l", t0 + Duration::from_millis(3));
+    let f = s.frame();
+    assert_eq!(f.row_text(0), "New frame");
+    assert_eq!(f.row_text(1), "> next");
+}
+
+#[test]
+fn split_and_combined_dec_2026_sequences_never_flash_blank() {
+    // 1. `ESC [ ? 2026 h` split across two byte chunks.
+    let mut s = session(40, 4);
+    let t0 = Instant::now();
+    data(&mut s, b"stable content\x1b[?202", t0);
+    assert_eq!(s.frame().row_text(0), "stable content");
+
+    data(&mut s, b"6h\x1b[2J\x1b[Hpartial", t0 + Duration::from_millis(1));
+    assert_eq!(s.frame().row_text(0), "stable content", "split DECSET 2026 must still hold pre-update frame");
+
+    data(&mut s, b" finished\x1b[?2026l", t0 + Duration::from_millis(2));
+    assert_eq!(s.frame().row_text(0), "partial finished");
+
+    // 2. Combined DECSET parameter list (`ESC [ ? 25 ; 2026 h`).
+    data(&mut s, b"\x1b[?25;2026h\x1b[2J\x1b[Hhalf-combined", t0 + Duration::from_millis(3));
+    assert_eq!(s.frame().row_text(0), "partial finished", "combined DECSET 2026 must hold pre-update frame");
+
+    data(&mut s, b" done\x1b[?25;2026l", t0 + Duration::from_millis(4));
+    assert_eq!(s.frame().row_text(0), "half-combined done");
+}
+
+#[test]
+fn genuine_clear_without_redraw_releases_after_clear_hold() {
+    let mut s = session(40, 4);
+    let t0 = Instant::now();
+    data(&mut s, b"before clear", t0);
+    assert_eq!(s.frame().row_text(0), "before clear");
+
+    // Screen cleared with no follow-up output: held briefly, then released cleanly.
+    data(&mut s, b"\x1b[H\x1b[2J", t0);
+    assert_eq!(s.frame().row_text(0), "before clear");
+    assert_eq!(s.next_deadline(), Some(t0 + CLEAR_HOLD));
+    assert!(!s.tick(t0 + CLEAR_HOLD - Duration::from_millis(1)).frame);
+    assert!(s.tick(t0 + CLEAR_HOLD).frame);
+    assert_eq!(s.frame().row_text(0), "");
+    assert_eq!(s.next_deadline(), None);
 }
