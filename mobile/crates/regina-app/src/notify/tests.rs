@@ -21,6 +21,8 @@ fn term(id: &str, program: &str) -> Terminal {
         last_activity_ms: 0.0,
         cols: 80,
         rows: 24,
+        keep: false,
+        has_resume: false,
     }
 }
 

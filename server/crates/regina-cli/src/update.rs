@@ -263,6 +263,8 @@ pub fn main(ctx: &mut Ctx, rest: &[String]) -> RpcResult<i32> {
     }
     swap_in(&staged, &exe)?;
     cleanup();
+    // Keep Claude Code and Codex resume hooks installed/up to date on update.
+    let _ = Command::new(&exe).arg("__install-hooks").stdin(Stdio::null()).stdout(Stdio::null()).status();
     // A running core takes it with a planned restart. The binary is already
     // swapped: a session whose paths do not resolve here (a socket path over
     // the OS limit) has no core to restart, and the update stands.

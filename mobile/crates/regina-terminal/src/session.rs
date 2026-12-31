@@ -32,8 +32,11 @@ pub const MAX_SELECTION_TEXT: usize = 64 << 10;
 /// Synchronized output (DEC mode 2026): a program brackets a redraw with it so
 /// the half-drawn screen is never shown.
 const SYNC_OUTPUT: u16 = 2026;
-const SYNC_OUTPUT_ON: &[u8] = b"\x1b[?2026h";
-const SYNC_OUTPUT_OFF: &[u8] = b"\x1b[?2026l";
+/// How long an unsynchronized full-screen clear (e.g. Codex CLI sending
+/// `ESC [ 1 ; 1 H ESC [ J` or `ESC [ 2 J ESC [ 3 J` right before opening
+/// `ESC [ ? 2026 h`) holds the last non-blank frame while waiting for the
+/// redraw to begin or draw text, before showing the blank screen anyway.
+pub const CLEAR_HOLD: Duration = Duration::from_millis(50);
 /// The frame's [`modes`] bits [`TerminalSession::chrome_modes`] answers.
 const CHROME_MODES: u32 = modes::CTRL
     | modes::CTRL_LOCKED
@@ -196,6 +199,10 @@ pub struct TerminalSession<L: Link> {
     /// desktop's render hold: nothing is predicted and the frame stays the
     /// one from before the hold until it ends or [`MAX_HOLD`] passes.
     held_since: Option<Instant>,
+    /// Since when an unsynchronized full-screen clear left the viewport blank:
+    /// holds the last non-blank frame for up to [`CLEAR_HOLD`] so a TUI that
+    /// clears just before opening mode 2026 or redrawing never flashes blank.
+    clear_hold_since: Option<Instant>,
     /// The frame from just before the hold began.
     held_frame: Option<Frame>,
     /// Find in the terminal (the screen and the scrollback).
@@ -328,6 +335,7 @@ impl<L: Link> TerminalSession<L> {
             generation: 1,
             title: String::new(),
             held_since: None,
+            clear_hold_since: None,
             held_frame: None,
             find: Find::default(),
             context_link: String::new(),
@@ -661,9 +669,9 @@ impl<L: Link> TerminalSession<L> {
             marked: self.field.composing(),
             // As the desktop: a program in the middle of a synchronized redraw has
             // its cursor anywhere, so nothing is predicted until it is done.
-            cursor_visible: vt.cursor_visible() && self.held_since.is_none(),
+            cursor_visible: vt.cursor_visible() && !self.is_held(),
             at_ground: vt.at_ground(),
-            held: self.held_since.is_some(),
+            held: self.is_held(),
             cursor: vt.cursor_xy(),
             cols,
             rows,
@@ -874,17 +882,43 @@ impl<L: Link> TerminalSession<L> {
     ///
     /// A chunk may end one redraw and begin the next (an animating program):
     /// the frame kept is the newest finished one. It is taken where a hold
-    /// begins, at the chunk's first and at its last `ESC [ ? 2026 h` (at most
+    /// begins, at the chunk's first and at its last DECSET 2026 (at most
     /// two frames a chunk, however many redraws it holds). None when the chunk ends every redraw it
-    /// begins (its last `ESC [ ? 2026 l` comes after its last `h`): the screen it leaves is a finished one
+    /// begins (its last DECRST 2026 comes after its last DECSET 2026): the screen it leaves is a finished one
     /// and a frame kept on the way would be dropped unseen. An agent animating sends dozens of such
     /// redraws a second, and taking that frame (the whole grid read, about as long as drawing it) was
     /// most of the time spent applying them.
+    ///
+    /// Also handles two real-world TUI patterns that otherwise flash a blank frame:
+    /// 1. Unsynchronized full-screen clear right before redraw (e.g. Codex CLI sending
+    ///    `ESC [ 1 ; 1 H ESC [ J` or `ESC [ 2 J ESC [ 3 J` outside `ESC [ ? 2026 h`,
+    ///    either in the same chunk or in an earlier packet): keeps the last non-blank
+    ///    frame for up to [`CLEAR_HOLD`] and upgrades it into the mode 2026 hold if
+    ///    synchronized output begins before content returns.
+    /// 2. Split or combined DECSET 2026 sequences (`ESC [ ? 202` + `6h`, or
+    ///    `ESC [ ? 25 ; 2026 h`) that a naive literal substring search misses.
     fn write_output(&mut self, bytes: &[u8], now: Instant) {
-        let n = SYNC_OUTPUT_ON.len();
-        let first = bytes.windows(n).position(|w| w == SYNC_OUTPUT_ON);
-        let last = bytes.windows(n).rposition(|w| w == SYNC_OUTPUT_ON);
-        let closed = last.is_some_and(|l| bytes.windows(n).rposition(|w| w == SYNC_OUTPUT_OFF).is_some_and(|off| off > l));
+        let (first, last, last_off) = find_sync_markers(bytes);
+        let closed = last.is_some_and(|l| last_off.is_some_and(|off| off > l));
+        let split_esc = !self.term.vt().at_ground();
+        let erase_before_sync = match first {
+            Some(f) => contains_erase_display(&bytes[..f]),
+            None => contains_erase_display(bytes),
+        };
+        let erase_after_sync = match last_off {
+            Some(off) => contains_erase_display(&bytes[off..]),
+            None => false,
+        };
+        let need_pre = self.held_frame.is_none()
+            && !self.term.vt().dec_mode(SYNC_OUTPUT)
+            && (split_esc || erase_before_sync || erase_after_sync);
+        let pre_frame = if need_pre {
+            let f = self.live_frame(false);
+            (!frame_is_blank(&f)).then_some(f)
+        } else {
+            None
+        };
+
         let points = match (first, last) {
             _ if closed => Vec::new(),
             (Some(f), Some(l)) if l > f => vec![f, l],
@@ -897,25 +931,77 @@ impl<L: Link> TerminalSession<L> {
             self.write_counted(&bytes[written..at]);
             written = at;
             if !self.term.vt().dec_mode(SYNC_OUTPUT) {
-                // Nothing held here: the screen is a finished one.
-                self.held_frame = Some(self.live_frame(false));
-                began = true;
+                // Nothing held here: the screen is a finished one, unless an unsynchronized
+                // clear right before `ESC [ ? 2026 h` just wiped it blank. Preserve any
+                // non-blank held frame rather than replacing it with a blank screen.
+                let snap = self.live_frame(false);
+                if !frame_is_blank(&snap) {
+                    self.held_frame = Some(snap);
+                    began = true;
+                } else if self.held_frame.is_some() {
+                    began = true;
+                } else if let Some(pre) = pre_frame.clone() {
+                    self.held_frame = Some(pre);
+                    began = true;
+                } else {
+                    self.held_frame = Some(snap);
+                    began = true;
+                }
             }
         }
         self.write_counted(&bytes[written..]);
+
         if self.term.vt().dec_mode(SYNC_OUTPUT) {
+            self.clear_hold_since = None;
+            if self.held_frame.is_none()
+                && let Some(pre) = pre_frame
+            {
+                self.held_frame = Some(pre);
+                began = true;
+            }
             if began {
                 self.held_since = Some(now);
             } else {
                 self.held_since.get_or_insert(now);
+            }
+        } else if self.clear_hold_since.is_some() || pre_frame.is_some() {
+            if self.viewport_is_blank() {
+                self.held_since = None;
+                if self.held_frame.is_none() {
+                    self.held_frame = pre_frame;
+                }
+                if self.held_frame.is_some() {
+                    self.clear_hold_since.get_or_insert(now);
+                } else {
+                    self.end_hold();
+                }
+            } else {
+                self.end_hold();
             }
         } else {
             self.end_hold();
         }
     }
 
+    fn is_held(&self) -> bool {
+        self.held_since.is_some() || self.clear_hold_since.is_some()
+    }
+
+    /// When an active screen hold (mode 2026 or post-clear grace period) expires.
+    pub fn hold_deadline(&self) -> Option<Instant> {
+        self.held_since
+            .map(|since| since + MAX_HOLD)
+            .or_else(|| self.clear_hold_since.map(|since| since + CLEAR_HOLD))
+    }
+
+    fn viewport_is_blank(&mut self) -> bool {
+        let Ok(grid) = self.term.snapshot() else { return false };
+        grid.cells.iter().all(|c| c.text.trim().is_empty() && c.bg.is_none() && !c.inverse)
+    }
+
     fn end_hold(&mut self) {
         self.held_since = None;
+        self.clear_hold_since = None;
         self.held_frame = None;
     }
 
@@ -933,7 +1019,7 @@ impl<L: Link> TerminalSession<L> {
         let vt = self.term.vt();
         self.history.as_ref().is_some_and(HistoryLoad::has_pending)
             && !self.selection.as_ref().is_some_and(|s| s.placing)
-            && self.held_since.is_none()
+            && !self.is_held()
             && !vt.alt_screen()
             && vt.at_ground()
     }
@@ -1029,7 +1115,7 @@ impl<L: Link> TerminalSession<L> {
         let vt = self.term.vt();
         let ok = job.term_epoch == self.term_epoch
             && !self.selection.as_ref().is_some_and(|s| s.placing)
-            && self.held_since.is_none()
+            && !self.is_held()
             && !vt.alt_screen()
             && vt.at_ground();
         if !ok {
@@ -1577,7 +1663,7 @@ impl<L: Link> TerminalSession<L> {
         self.predictor.invalidate();
         self.selection = None;
         // A frame of the old size is no use to the canvas: draw what there is.
-        self.held_frame = None;
+        self.end_hold();
         if self.attached {
             self.link.resize(cols, rows);
             self.link.facts(&self.facts());
@@ -1598,6 +1684,9 @@ impl<L: Link> TerminalSession<L> {
             self.term_write(b"\x1b[?2026l");
             self.end_hold();
             changed = self.bump().or(self.put_in_history());
+        } else if self.clear_hold_since.is_some_and(|since| now.saturating_duration_since(since) >= CLEAR_HOLD) {
+            self.end_hold();
+            changed = self.bump().or(self.put_in_history());
         }
         if self.predictor.expire(now) {
             changed = changed.or(self.bump());
@@ -1612,7 +1701,7 @@ impl<L: Link> TerminalSession<L> {
 
     /// When [`TerminalSession::tick`] next has something to do.
     pub fn next_deadline(&self) -> Option<Instant> {
-        let hold = self.held_since.map(|since| since + MAX_HOLD);
+        let hold = self.hold_deadline();
         let find = (!self.background && self.find.open && self.find.dirty).then(|| self.find.scanned.map_or_else(Instant::now, |t| t + FIND_REFRESH));
         [self.predictor.next_deadline(), hold, find].into_iter().flatten().min()
     }
@@ -2146,7 +2235,7 @@ impl<L: Link> TerminalSession<L> {
             // The key-to-local-paint time of the keys typed since the last frame.
             t.painted(Instant::now());
         }
-        if self.held_since.is_some()
+        if self.is_held()
             && let Some(held) = self.held_frame.as_ref()
         {
             let mut f = held.clone();
@@ -2544,4 +2633,78 @@ fn paint_overlay(frame: &mut Frame, overlay: &Overlay, theme: &Theme, underline:
         cur.wide = under.attrs.has(Attrs::WIDE);
     }
     frame.modes |= modes::PREDICTING;
+}
+
+/// Scans `bytes` for DECSET/DECRST sequences that include mode 2026 (both standalone
+/// `ESC [ ? 2026 h` / `l` and combined parameter lists like `ESC [ ? 25 ; 2026 h`).
+/// Returns `(first_on, last_on, last_off)` byte offsets of the leading `ESC`.
+fn find_sync_markers(bytes: &[u8]) -> (Option<usize>, Option<usize>, Option<usize>) {
+    let (mut first_on, mut last_on, mut last_off) = (None, None, None);
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 3 < len {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) else { break };
+        let esc = i + rel;
+        if esc + 3 >= len {
+            break;
+        }
+        if bytes[esc + 1] != b'[' || bytes[esc + 2] != b'?' {
+            i = esc + 1;
+            continue;
+        }
+        let mut j = esc + 3;
+        let mut cur: u32 = 0;
+        let mut has_digit = false;
+        let mut has_2026 = false;
+        while j < len {
+            let b = bytes[j];
+            if b.is_ascii_digit() {
+                cur = cur.saturating_mul(10).saturating_add((b - b'0') as u32);
+                has_digit = true;
+                j += 1;
+            } else if b == b';' {
+                if has_digit && cur == u32::from(SYNC_OUTPUT) {
+                    has_2026 = true;
+                }
+                cur = 0;
+                has_digit = false;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if j < len {
+            if has_digit && cur == u32::from(SYNC_OUTPUT) {
+                has_2026 = true;
+            }
+            if has_2026 {
+                match bytes[j] {
+                    b'h' => {
+                        first_on.get_or_insert(esc);
+                        last_on = Some(esc);
+                    }
+                    b'l' => {
+                        last_off = Some(esc);
+                    }
+                    _ => {}
+                }
+            }
+            i = j + 1;
+        } else {
+            break;
+        }
+    }
+    (first_on, last_on, last_off)
+}
+
+/// Whether `bytes` contains an Erase in Display sequence (`CSI J`, `CSI 0 J`, or `CSI 2 J`)
+/// that can clear the visible viewport.
+fn contains_erase_display(bytes: &[u8]) -> bool {
+    bytes.windows(3).any(|w| w == b"\x1b[J")
+        || bytes.windows(4).any(|w| w == b"\x1b[0J" || w == b"\x1b[2J")
+}
+
+/// Whether `frame` has no visible text or styled cell backgrounds (a blank screen).
+fn frame_is_blank(frame: &Frame) -> bool {
+    frame.cells.iter().all(|c| c.text.trim().is_empty() && c.bg == frame.bg)
 }

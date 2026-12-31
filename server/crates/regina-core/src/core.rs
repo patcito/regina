@@ -77,6 +77,8 @@ pub struct Core {
     pub telegram: crate::telegram::Bridge,
     /// Custom blocks plugin registry, persistence, and HTTP bridge (docs/blocks.md).
     pub blocks: crate::blocks::Blocks,
+    /// Status of automatic agent resume hook installation (Claude Code, Codex).
+    pub resume_hooks: Mutex<crate::resume_hooks::ResumeHooksStatus>,
 }
 
 impl Core {
@@ -117,6 +119,7 @@ impl Core {
             importing: AtomicBool::new(false),
             telegram: crate::telegram::Bridge::default(),
             blocks: crate::blocks::Blocks::default(),
+            resume_hooks: Mutex::new(crate::resume_hooks::ResumeHooksStatus::default()),
         })
     }
 

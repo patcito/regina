@@ -113,7 +113,13 @@ impl Terminals {
             "title" => set(&["title"]),
             "labels" => set(&["labels"]),
             "name" => set(&["name"]),
-            "keep" => set(&["keep"]),
+            "keep" => {
+                set(&["keep"]);
+                if data.get("resume_state").is_some() {
+                    set(&["resume_state"]);
+                }
+            }
+            "resume_state" => set(&["resume_state"]),
             "size" => set(&["cols", "rows"]),
             "foreground" => t["foreground"] = data.clone(),
             "activity" => set(&["activity"]),
@@ -298,5 +304,18 @@ mod tests {
         assert_eq!(w[2].sessions.len(), 2);
         assert_eq!(w[3].id, "dir:/tmp");
         assert!(workspaces(&Value::Null, &[]).is_empty());
+    }
+
+    #[test]
+    fn resume_state_and_keep_events_update_terminal_record() {
+        let mut t = Terminals::from_snapshot(&json!({"seq": 1, "terminals": [
+            {"address": "t1", "state": "live", "keep": true, "resume_state": "none", "cwd": "/w"}
+        ]}));
+        assert_eq!(t.live()[0].raw["resume_state"], "none");
+        t.push(&line(json!({"method": "event", "params": {"seq": 2, "type": "resume_state", "terminal": "t1", "data": {"resume_state": "saved"}}})));
+        assert_eq!(t.live()[0].raw["resume_state"], "saved");
+        t.push(&line(json!({"method": "event", "params": {"seq": 3, "type": "keep", "terminal": "t1", "data": {"keep": false, "resume_state": null}}})));
+        assert_eq!(t.live()[0].raw["keep"], false);
+        assert!(t.live()[0].raw["resume_state"].is_null());
     }
 }

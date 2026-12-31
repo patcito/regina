@@ -1,11 +1,15 @@
 #!/bin/sh
-# agent-resume-hook: tell the terminal how to resume a Claude Code or Codex
+# agent-resume-hook: tell the terminal how to resume a coding agent
 # session after the terminal loses it (OSC 7577, Program Resume Protocol:
 # https://www.superlogical.com/rex/docs/build/program-resume).
 #
 # Usage, as a SessionStart and UserPromptSubmit hook (JSON arrives on stdin):
-#   agent-resume-hook claude    reports: claude [kept flags] --resume <session_id>
-#   agent-resume-hook codex     reports: codex resume [kept flags] <session_id>
+#   agent-resume-hook claude       reports: claude [kept flags] --resume <session_id>
+#   agent-resume-hook codex        reports: codex resume [kept flags] <session_id>
+#   agent-resume-hook kimi         reports: kimi [kept flags] --session <session_id>
+#   agent-resume-hook opencode     reports: opencode [kept flags] --session <session_id>
+#   agent-resume-hook antigravity  reports: agy [kept flags] --resume <session_id>
+#   agent-resume-hook dsh-tui      reports: dsh-tui [kept flags] --session <session_id> --resume
 #
 # A session the agent has not saved yet cannot be resumed: until the first
 # prompt (or while the transcript file does not exist) the report is the same
@@ -36,7 +40,26 @@ token=${OSC7577_TOKEN:-}
 # Nothing this script starts may see the token.
 unset OSC7577_TOKEN
 [ -n "$token" ] || exit 0
-case $agent in claude | codex) ;; *) exit 0 ;; esac
+case $agent in
+claude | codex | kimi | opencode | antigravity | agy | dsh-tui | deesh) ;;
+*) exit 0 ;;
+esac
+# Normalize aliases to canonical handler names while preserving requested binary name.
+default_prog=$agent
+case $agent in
+antigravity | agy)
+    handler=agy
+    default_prog=$agent
+    [ "$agent" = antigravity ] && default_prog=agy
+    ;;
+dsh-tui | deesh)
+    handler=dsh_tui
+    default_prog=$agent
+    ;;
+*)
+    handler=$agent
+    ;;
+esac
 case $token in *[!A-Za-z0-9_-]*) exit 0 ;; esac
 [ "${#token}" -ge 22 ] && [ "${#token}" -le 64 ] || exit 0
 
@@ -76,12 +99,30 @@ name_of() {
     if [ -r "/proc/$1/comm" ]; then cat "/proc/$1/comm"; else ps -o comm= -p "$1" | sed 's|.*/||'; fi
 } 2>/dev/null
 
-# Claude Code installed from npm runs as node with the package's cli on its command line.
+# Agents installed from npm may run as node with their script on the command line.
 is_agent() {
     n=$(name_of "$1")
     [ "$n" = "$agent" ] && return 0
-    [ "$agent" = claude ] && [ "$n" = node ] && [ -r "/proc/$1/cmdline" ] &&
-        tr '\0' '\n' <"/proc/$1/cmdline" | grep -q 'claude-code'
+    case $handler in
+    claude)
+        [ "$n" = node ] && [ -r "/proc/$1/cmdline" ] &&
+            tr '\0' '\n' <"/proc/$1/cmdline" | grep -q 'claude-code'
+        ;;
+    agy)
+        [ "$n" = agy ] || [ "$n" = antigravity ]
+        ;;
+    dsh_tui)
+        [ "$n" = dsh-tui ] || [ "$n" = deesh ] && return 0
+        [ "$n" = node ] && [ -r "/proc/$1/cmdline" ] &&
+            tr '\0' '\n' <"/proc/$1/cmdline" | grep -Eq '(^|/)(dsh-tui|deesh)(\.ts|\.js)?$'
+        ;;
+    kimi)
+        [ "$n" = kimi ] && return 0
+        [ "$n" = node ] && [ -r "/proc/$1/cmdline" ] &&
+            tr '\0' '\n' <"/proc/$1/cmdline" | grep -q 'kimi'
+        ;;
+    *) return 1 ;;
+    esac
 }
 
 owner=${AGENT_RESUME_PID:-}
@@ -134,11 +175,15 @@ if [ "${AGENT_RESUME_FLAGS:-1}" != 0 ] && [ -r "$cmdline" ]; then
 fi
 
 # Program: an absolute path to the agent itself is kept, anything else is the bare name.
-program=$agent
+program=$default_prog
 first=$(printf '%s\n' "$original" | sed -n 1p)
-case $first in /*/"$agent") program=$first ;; esac
+case $first in
+/*/"$default_prog") program=$first ;;
+/*/agy | /*/antigravity) [ "$handler" = agy ] && program=$first ;;
+/*/dsh-tui | /*/deesh) [ "$handler" = dsh_tui ] && program=$first ;;
+esac
 add "$program"
-[ "$agent" = codex ] && [ "$resume" = 1 ] && add resume
+[ "$handler" = codex ] && [ "$resume" = 1 ] && add resume
 
 # The kept flags. "value" takes the next argument, "list" takes arguments up to the next flag.
 claude_flag() {
@@ -171,13 +216,51 @@ codex_flag() {
     esac
 }
 
+kimi_flag() {
+    case $1 in
+    -y | --yolo | --auto | --plan) echo flag ;;
+    -m | --model | --skills-dir | --add-dir) echo value ;;
+    --model=* | --skills-dir=* | --add-dir=*) echo flag ;;
+    -p | --prompt | --prompt=* | --stdin | --file | --file=*) echo stop ;;
+    esac
+}
+
+opencode_flag() {
+    case $1 in
+    --standalone | --auto) echo flag ;;
+    --server | -m | --model | --agent) echo value ;;
+    --server=* | --model=* | --agent=*) echo flag ;;
+    --prompt | --prompt=*) echo stop ;;
+    esac
+}
+
+agy_flag() {
+    case $1 in
+    --dangerously-skip-permissions | --sandbox | --remote-agent | --remote-control) echo flag ;;
+    --add-dir | --agent | --effort | --mode | --model | --project | --settings) echo value ;;
+    --add-dir=* | --agent=* | --effort=* | --mode=* | --model=* | --project=* | --settings=*) echo flag ;;
+    -p | --print | --prompt | -i | --prompt-interactive | --print=* | --prompt=* | --prompt-interactive=*) echo stop ;;
+    esac
+}
+
+dsh_tui_flag() {
+    case $1 in
+    --mock | --no-detach | --spawn) echo flag ;;
+    --url | --token | --bin | --profile | --cwd | --workspace | --provider | --model | --dsh-home | --patch) echo value ;;
+    --url=* | --token=* | --bin=* | --profile=* | --cwd=* | --workspace=* | --provider=* | --model=* | --dsh-home=* | --patch=*) echo flag ;;
+    --list-sessions) echo stop ;;
+    esac
+}
+
 # The first word that is not a flag picks a codex subcommand: only the
 # interactive ones (none, resume, fork) are resumable.
 mode=
 positional=0
 if [ -n "$original" ]; then
     skip=1
-    [ "$agent" = claude ] && [ "$(name_of "$owner")" = node ] && skip=2
+    case $handler in
+    claude | kimi | dsh_tui) [ "$(name_of "$owner")" = node ] && skip=2 ;;
+    esac
     while IFS= read -r arg; do
         if [ "$skip" -gt 0 ]; then
             skip=$((skip - 1))
@@ -201,7 +284,7 @@ if [ -n "$original" ]; then
         end) continue ;;
         esac
         [ "$arg" = -- ] && mode=end && continue
-        kind=$("${agent}_flag" "$arg")
+        kind=$("${handler}_flag" "$arg")
         case $kind in
         flag) add "$arg" ;;
         value | list)
@@ -219,10 +302,24 @@ if [ -n "$original" ]; then
         '')
             case $arg in -*) ;; *)
                 positional=$((positional + 1))
-                if [ "$agent" = codex ] && [ "$positional" = 1 ]; then
+                if [ "$handler" = codex ] && [ "$positional" = 1 ]; then
                     case $arg in resume | fork) ;; exec | e | review | mcp | mcp-server | app-server | \
                         login | logout | apply | cloud | sandbox | debug | completion | help | features) exit 0 ;;
                     esac
+                elif [ "$handler" = kimi ] && [ "$positional" = 1 ]; then
+                    case $arg in export | fork | provider | session | acp | web | rc | remote | login | \
+                        doctor | vis | install-desktop | app | migrate | import-sessions | upgrade | update) exit 0 ;;
+                    esac
+                elif [ "$handler" = opencode ] && [ "$positional" = 1 ]; then
+                    case $arg in upgrade | update | uninstall | acp | api | debug | auth | mcp | plugin | \
+                        models | stats | run | session | service | reload | pair | serve) exit 0 ;;
+                    esac
+                elif [ "$handler" = agy ] && [ "$positional" = 1 ]; then
+                    case $arg in acp | agent | agents | changelog | conversations | help | install | login | \
+                        logout | mcp | mic-serve | models | plugin | plugins | remote-control | update | usage) exit 0 ;;
+                    esac
+                elif [ "$handler" = dsh_tui ] && [ "$positional" = 1 ]; then
+                    case $arg in sessions | ls | daemon) exit 0 ;; esac
                 fi
                 ;;
             esac
@@ -234,8 +331,24 @@ EOF
 fi
 
 if [ "$resume" = 1 ]; then
-    if [ "$agent" = claude ]; then add --resume; fi
-    add "$sid"
+    case $handler in
+    claude | agy)
+        add --resume
+        add "$sid"
+        ;;
+    codex)
+        add "$sid"
+        ;;
+    kimi | opencode)
+        add --session
+        add "$sid"
+        ;;
+    dsh_tui)
+        add --session
+        add "$sid"
+        add --resume
+        ;;
+    esac
 fi
 
 cwd=$(readlink "/proc/$owner/cwd" 2>/dev/null)

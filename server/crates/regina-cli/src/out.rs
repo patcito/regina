@@ -24,7 +24,7 @@ pub fn agent(rec: &Value) -> String {
 /// The short row of `ls --json` and `run --bg` (C1).
 pub fn short_row(rec: &Value) -> Value {
     let mut m = Map::new();
-    for k in ["address", "name", "template", "parent", "state", "turn", "exit_code", "signal", "reason", "cwd"] {
+    for k in ["address", "name", "template", "parent", "state", "turn", "exit_code", "signal", "reason", "cwd", "keep", "resume_state"] {
         if let Some(v) = rec.get(k).filter(|v| !v.is_null()) {
             m.insert(k.into(), v.clone());
         }
@@ -50,10 +50,16 @@ pub fn status_cell(rec: &Value) -> String {
         }
         return rec["reason"].as_str().unwrap_or("finished").to_string();
     }
-    if rec["pid"].is_null() && !rec["reason"].is_null() {
-        return format!("lost ({})", rec["reason"].as_str().unwrap_or(""));
+    let base_status = if rec["pid"].is_null() && !rec["reason"].is_null() {
+        format!("lost ({})", rec["reason"].as_str().unwrap_or(""))
+    } else {
+        status_word(rec).unwrap_or_else(|| "running".into())
+    };
+    if rec["keep"].as_bool() == Some(true) && rec["resume_state"].as_str() == Some("none") {
+        format!("{base_status} (no saved resume)")
+    } else {
+        base_status
     }
-    status_word(rec).unwrap_or_else(|| "running".into())
 }
 
 fn base(p: &str) -> &str {
@@ -96,6 +102,13 @@ pub fn record(r: &Value) -> String {
     s.push_str(&format!("  cwd: {}\n", field("cwd")));
     if let Some(p) = r["pid"].as_i64() {
         s.push_str(&format!("  pid: {p}\n"));
+    }
+    if r["keep"].as_bool() == Some(true) {
+        let rs = match r["resume_state"].as_str() {
+            Some("saved") => "saved",
+            _ => "none (no saved resume)",
+        };
+        s.push_str(&format!("  keep: true\n  resume: {rs}\n"));
     }
     if let Some(st) = status_word(r) {
         s.push_str(&format!("  status: {st} (turn {})\n", r["turn"]));
@@ -261,5 +274,19 @@ mod tests {
     fn table_has_a_header_and_hidden_count() {
         let t = table(&json!({"terminals":[rec()],"hidden_finished":2}), false);
         assert!(t.contains("AGENT") && t.contains("t1 w") && t.contains("running") && t.contains("2 finished hidden"));
+    }
+
+    #[test]
+    fn kept_terminal_without_saved_resume_is_surfaced() {
+        let mut r = rec();
+        r["keep"] = json!(true);
+        r["resume_state"] = json!("none");
+        assert_eq!(status_cell(&r), "running (no saved resume)");
+        assert!(record(&r).contains("resume: none (no saved resume)"));
+        assert_eq!(short_row(&r)["resume_state"], "none");
+
+        r["resume_state"] = json!("saved");
+        assert_eq!(status_cell(&r), "running");
+        assert!(record(&r).contains("resume: saved"));
     }
 }
