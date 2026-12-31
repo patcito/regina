@@ -17,7 +17,7 @@
 //! brand new app (a new store, re-paired) finds it again, because the
 //! document, not the app, holds it.
 
-use exact_runner::{Answer, DataSource, Outcome, Store, Value};
+use exact_data_seam::{Answer, DataSource, Outcome, Store, Value};
 use regina_data::Regina;
 use serde_json::Value as Json;
 use std::path::{Path, PathBuf};

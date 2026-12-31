@@ -28,7 +28,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use exact_runner::{Answer, DataSource, Store, Value};
+use exact_data_seam::{Answer, DataSource, Store, Value};
 use regina_app::backend::TermStream;
 use regina_data::{Regina, terminal_set_clock, terminal_sync as sync, terminal_work};
 use regina_terminal::regina_frame::Frame;

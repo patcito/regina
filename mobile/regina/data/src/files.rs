@@ -5,7 +5,7 @@
 //! a picture only when its bytes are one, and nothing is run.
 
 use crate::shapes::{ContractValue, Crumb, FileEntry, FileLine, FileList, FileView};
-use exact_runner::Value;
+use exact_data_seam::Value;
 use regina_app::core::AppCore;
 use regina_app::file_browser::{self as fb, Shown};
 

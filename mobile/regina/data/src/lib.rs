@@ -31,15 +31,7 @@
 //!   terminal is mirrored from AppCore (`sync_terminal`), and any other key is
 //!   the local preview.
 
-/// The binding `build.rs` generates from the app's plan (`contract::module_rust`): the native modules
-/// the Contract names, here `@exact/clipboard`, whose `read` only data code may call.
-pub mod modules {
-    #![allow(missing_docs, clippy::all, dead_code)]
-    include!(concat!(env!("OUT_DIR"), "/modules.rs"));
-}
-
-use exact_data::storage;
-use exact_runner::{Answer, DataError, DataSource, Native, Outcome, Store, Value};
+use exact_data_seam::{storage, Answer, DataError, DataSource, Native, Outcome, Store, Value};
 
 use regina_app::core::{AppCore, HomeQuery, LegacyHost, OverviewTab, PairError, PairOutcome, WorkspaceSection};
 use regina_app::pairing::{self, ManualForm, PairingInfo, PayloadParser};
@@ -143,9 +135,6 @@ pub struct Regina {
     drop_job: Option<DropJob>,
     /// Files a phone's picker chose, read from the app's temporary folder one at a time and sent to the terminal's machine.
     upload_job: Option<UploadJob>,
-    /// A clipboard being pasted, until the clipboard's answer: the terminal it goes to, and whether its text
-    /// comes first (Paste: text, else its image) or its image (Paste Image: the image, else its text).
-    clip_job: Option<(String, bool)>,
     /// Files downloaded into memory for the share sheet, waiting to be written under `app:/cache/dl`.
     dl_ready: Vec<(String, Vec<u8>)>,
     /// File links (docs/file-links.md): the view's clock at its last tick, and a Ctrl+click or mobile
@@ -302,7 +291,6 @@ impl Default for Regina {
             local_seen: false,
             drop_job: None,
             upload_job: None,
-            clip_job: None,
             dl_ready: Vec::new(),
             dl_out: None,
             dl_open: Vec::new(),
@@ -1986,7 +1974,7 @@ impl Regina {
                 let report = core.diagnostics_report(&text(args, 0));
                 return Ok(Answer::Later(storage::request(
                     "fs.writeFile",
-                    json!({"path": REPORT_FILE, "text": report}),
+                    &[("path", REPORT_FILE), ("text", &report)],
                 )));
             }
             "clearLogs" => {
@@ -2017,7 +2005,7 @@ impl Regina {
             self.pending.push((key, value));
             return Ok(Answer::Later(storage::request(
                 "fs.atomicWriteFile",
-                json!({"path": HOSTS_FILE, "text": self.core.hosts_file()}),
+                &[("path", HOSTS_FILE), ("text", &self.core.hosts_file())],
             )));
         }
         Ok(Answer::Now(value))
@@ -2386,7 +2374,6 @@ fn terminal_source(source: &str, args: &[Value], live: bool) -> Option<Result<Va
                 return Some(Err(DataError::DeferredAtBake {
                     message: "a terminal's frame is answered on the device, never baked".into(),
                     warning: false,
-                    fact: false,
                 }));
             }
             arg_text(args, 0, source).and_then(|k| terminal::frame(&k).map(|v| term_frame(v, None)).map_err(unavailable))
@@ -2817,7 +2804,12 @@ impl Regina {
     fn drop_next(&mut self) -> Result<Answer, DataError> {
         let Some(job) = self.drop_job.as_mut() else { return Ok(Answer::Now(Value::str(""))) };
         if let Some(handle) = job.todo.first().cloned() {
-            return Ok(Answer::Later(storage::request("fs.realpath", json!({"path": handle}))));
+            if !handle.starts_with("doc:") && !handle.starts_with("app:") {
+                job.todo.remove(0);
+                job.paths.push(handle);
+                return self.drop_next();
+            }
+            return Ok(Answer::Later(storage::request("fs.realpath", &[("path", &handle)])));
         }
         let job = self.drop_job.take().expect("a job");
         self.dropped(&job.key, job.paths);
@@ -2830,7 +2822,7 @@ impl Regina {
     fn upload_next(&mut self) -> Result<Answer, DataError> {
         let Some(job) = self.upload_job.as_ref() else { return Ok(Answer::Now(Value::str(""))) };
         if let Some((_, path)) = job.todo.first() {
-            return Ok(Answer::Later(storage::request("fs.readFile", json!({"path": path}))));
+            return Ok(Answer::Later(storage::request("fs.readFile", &[("path", path)])));
         }
         let job = self.upload_job.take().expect("a job");
         terminal::frame(&job.key).map(|v| Answer::Now(term_frame(v, None))).map_err(DataError::Unavailable)
@@ -2873,21 +2865,21 @@ impl Regina {
         let Some(out) = self.dl_out.as_mut() else { return Ok(Answer::Now(Value::list(vec![]))) };
         if !out.made {
             out.made = true;
-            return Ok(Answer::Later(storage::request("fs.mkdir", json!({"path": DL_DIR}))));
+            return Ok(Answer::Later(storage::request("fs.mkdir", &[("path", DL_DIR)])));
         }
         // The previous download is let go (its share sheet or viewer is done with it); a refusal is not looked at.
         if let Some(stale) = out.stale.take() {
-            return Ok(Answer::Later(storage::request("fs.rm", json!({"path": stale}))));
+            return Ok(Answer::Later(storage::request("fs.rm", &[("path", &stale)])));
         }
         // An empty file is still written once.
         if !out.started || out.sent < out.bytes.len() {
             let end = (out.sent + DL_PIECE).min(out.bytes.len());
             let op = if out.started { "fs.appendFile" } else { "fs.writeFile" };
             out.started = true;
-            let piece = out.bytes[out.sent..end].to_vec();
+            let piece = exact_data_seam::encoding::base64(&out.bytes[out.sent..end]);
             out.sent = end;
             let path = format!("{DL_DIR}/{}", out.name);
-            return Ok(Answer::Later(storage::request(op, json!({"path": path, "bytes": piece}))));
+            return Ok(Answer::Later(storage::request(op, &[("path", &path), ("base64", &piece)])));
         }
         let out = self.dl_out.take().expect("a file");
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
@@ -2908,39 +2900,8 @@ impl Regina {
         self.download_next()
     }
 
-    /// The clipboard answered a paste of an image: its PNG (a sanitized copy under `app:/tmp/`) is read and sent like a
-    /// picked photo; a clipboard with text only is pasted as text.
-    fn clipboard_read(&mut self, outcome: &Outcome) -> Result<Answer, DataError> {
-        let (key, text_first) = self.clip_job.take().unwrap_or_default();
-        let frame = || terminal::frame(&key).map(|v| Answer::Now(term_frame(v, None))).map_err(DataError::Unavailable);
-        match modules::clipboard::read_reply(outcome) {
-            Ok(items) => {
-                let text = items.iter().find_map(|i| i.text_plain.clone().filter(|t| !t.is_empty()));
-                match text.as_deref() {
-                    Some(text) if text_first => {
-                        if text.len() > regina_terminal::MAX_KEYBOARD_PASTE {
-                            terminal::set_notice("The pasted text was too long and was not sent.");
-                        } else {
-                            _ = terminal::paste(&key, text);
-                        }
-                        return frame();
-                    }
-                    _ => {}
-                }
-                if let Some(path) = items.iter().find_map(|i| i.image_png.clone()) {
-                    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-                    self.upload_job = Some(UploadJob { key: key.clone(), todo: vec![(format!("paste-{stamp}.png"), path)] });
-                    return self.upload_next();
-                }
-                match text {
-                    Some(text) => _ = terminal::paste(&key, &text),
-                    None => terminal::set_notice(if text_first { "The clipboard is empty" } else { "The clipboard has no image" }),
-                }
-            }
-            Err(e) => terminal::set_notice(&regina_app::transfer::clipboard_refusal(&e.code, &e.message)),
-        }
-        frame()
-    }
+    /// Exact 3: clipboard reads run in Contract (`@exact/clipboard`'s `readText` / `readImage`)
+    /// and pass any image path under `app:/tmp/` into `terminalClipImage`, which uploads it like a picked file.
 
     /// A picked file was read (or refused): send it, and go on to the next.
     fn uploaded(&mut self, result: Result<serde_json::Value, String>) -> Result<Answer, DataError> {
@@ -3234,14 +3195,24 @@ impl Regina {
             return self.upload_next();
         }
         if source == "terminalClipImage" {
-            // `text`: the Paste of a host whose clipboard is Exact's (a phone, Windows, macOS): the data crate reads
-            // none there, and Paste did nothing (the long-press menu's Paste on Android).
-            let text_first = args.get(1).and_then(Value::as_str) == Some("text");
-            self.clip_job = Some((key, text_first));
-            return Ok(Answer::Later(
-                modules::clipboard::read(&modules::clipboard::ReadOptions::default())
-                    .map_err(|e| DataError::Unavailable(e.to_string()))?,
-            ));
+            // Exact 3: Contract reads the clipboard via @exact/clipboard (`readImage` / `readText`)
+            // and passes the sanitized image path (`app:/tmp/...`) here.
+            let path = args.get(1).and_then(Value::as_str).unwrap_or("").trim();
+            if path.starts_with("app:/") {
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+                self.upload_job = Some(UploadJob { key: key.clone(), todo: vec![(format!("paste-{stamp}.png"), path.to_string())] });
+                return self.upload_next();
+            }
+            if !path.is_empty() && path != "text" {
+                if path.len() > regina_terminal::MAX_KEYBOARD_PASTE {
+                    terminal::set_notice("The pasted text was too long and was not sent.");
+                } else {
+                    _ = terminal::paste(&key, path);
+                }
+            } else {
+                terminal::set_notice(if path == "text" { "The clipboard is empty" } else { "The clipboard has no image" });
+            }
+            return terminal::frame(&key).map(|v| Answer::Now(term_frame(v, None))).map_err(DataError::Unavailable);
         }
         if source == "terminalDrop" {
             let handles = arg_text(args, 1, source)?;
@@ -3490,10 +3461,7 @@ fn answers_live() -> bool {
 
 impl DataSource for Regina {
     fn grants(&self) -> &str {
-        static GRANTS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        GRANTS.get_or_init(|| {
-            "fs.read doc:/\nfs.read app:/data\nfs.write app:/data\nfs.read app:/cache\nfs.write app:/cache\nfs.read app:/tmp\nclipboard.read\nsecret.keep regina-hosts\nsecret.keep regina.hosts\ndevice.camera purpose.camera\ndevice.notifications purpose.notifications".into()
-        })
+        "fs.read app:/data\nfs.write app:/data\nfs.read app:/cache\nfs.write app:/cache\nfs.read app:/tmp\nsecret.keep regina-hosts\nsecret.keep regina.hosts"
     }
 
     fn native(&self) -> Option<Native> {
@@ -3516,7 +3484,6 @@ impl DataSource for Regina {
             return Err(DataError::DeferredAtBake {
                 message: "the previous version's settings are read on this computer".into(),
                 warning: false,
-                fact: false,
             });
         }
         // A live source asked without a host (the bake, a unit test): not ready.
@@ -3544,7 +3511,7 @@ impl DataSource for Regina {
             // A picked file is Exact's copy under app:/tmp, read through Exact's storage (`parse` checks its bytes).
             let path = text(args, 0);
             if path.starts_with("app:/") {
-                return Ok(Answer::Later(storage::request("fs.readFile", json!({"path": path}))));
+                return Ok(Answer::Later(storage::request("fs.readFile", &[("path", &path)])));
             }
             return Ok(Answer::Now(background_check(&path)));
         }
@@ -3567,7 +3534,7 @@ impl DataSource for Regina {
             return placeholder(source).map(Answer::Now).ok_or_else(|| DataError::UnknownSource(source.into()));
         }
         if !self.core.loaded && Self::needs_hosts(source) {
-            return Ok(Answer::Later(storage::request("fs.readFile", json!({"path": HOSTS_FILE}))));
+            return Ok(Answer::Later(storage::request("fs.readFile", &[("path", HOSTS_FILE)])));
         }
         self.live(store, source, args)
     }
@@ -3576,11 +3543,7 @@ impl DataSource for Regina {
         if source == "downloadReady" {
             return self.download_written(outcome);
         }
-        // The clipboard's own reply (the first step of a pasted image); its file read, the second, answers like an upload.
-        if source == "terminalClipImage" && self.upload_job.is_none() {
-            return self.clipboard_read(&outcome);
-        }
-        let result = storage::response(outcome);
+        let result = storage::response(outcome).map_err(|e| e.to_string());
         if source == "terminalUpload" || source == "terminalClipImage" {
             return self.uploaded(result);
         }
@@ -3708,7 +3671,6 @@ fn engine() -> Result<Value, DataError> {
         return Err(DataError::DeferredAtBake {
             message: "the engine check runs on the device".into(),
             warning: false,
-            fact: false,
         });
     }
     Ok(Value::str(&match regina_vt::proof_of_life(48, 12) {
@@ -3753,7 +3715,7 @@ mod tests {
     /// A downloaded file is written for the share sheet in pieces: the folder, a write, appends, then its path.
     #[test]
     fn a_downloaded_file_is_written_in_pieces_then_named_for_the_share_sheet() {
-        use exact_runner::{Answer, DataSource, Outcome};
+        use exact_data_seam::{Answer, DataSource, Outcome};
         let mut r = super::Regina::default();
         let reply = || Outcome::Storage(br#"{"version":1,"result":null}"#.to_vec());
         // Nothing waits: an empty list, and nothing is asked.
@@ -3764,7 +3726,7 @@ mod tests {
         while let Answer::Later(_) = answer {
             asked += 1;
             assert!(asked < 20, "the chain never ends");
-            answer = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], reply()).unwrap();
+            answer = DataSource::parse(&mut r, &mut exact_data_seam::Store::default(), "downloadReady", &[], reply()).unwrap();
         }
         // The folder, then three pieces.
         assert_eq!(asked, 4);
@@ -3780,7 +3742,7 @@ mod tests {
         let mut answer = r.download_ready().unwrap();
         while let Answer::Later(req) = answer {
             asked.push(String::from_utf8_lossy(req.storage.as_deref().unwrap_or_default()).into_owned());
-            answer = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], reply()).unwrap();
+            answer = DataSource::parse(&mut r, &mut exact_data_seam::Store::default(), "downloadReady", &[], reply()).unwrap();
         }
         assert_eq!(asked.len(), 3);
         assert!(asked[1].contains("fs.rm") && asked[1].contains("big.bin"), "{asked:?}");
@@ -3792,7 +3754,7 @@ mod tests {
         r.dl_open.push("report.pdf".into());
         let mut answer = r.download_ready().unwrap();
         while let Answer::Later(_) = answer {
-            answer = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], reply()).unwrap();
+            answer = DataSource::parse(&mut r, &mut exact_data_seam::Store::default(), "downloadReady", &[], reply()).unwrap();
         }
         let super::Value::List(l) = (match answer { Answer::Now(v) => v, _ => unreachable!() }) else { panic!("a list") };
         assert_eq!(l[3].as_str(), Some("share"));
@@ -3802,7 +3764,7 @@ mod tests {
         r.dl_video.push("clip.mp4".into());
         let mut answer = r.download_ready().unwrap();
         while let Answer::Later(_) = answer {
-            answer = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], reply()).unwrap();
+            answer = DataSource::parse(&mut r, &mut exact_data_seam::Store::default(), "downloadReady", &[], reply()).unwrap();
         }
         let super::Value::List(l) = (match answer { Answer::Now(v) => v, _ => unreachable!() }) else { panic!("a list") };
         assert_eq!(l[0].as_str(), Some("app:/cache/dl/clip.mp4"));
@@ -3811,10 +3773,10 @@ mod tests {
         // A refused write ends the file with a notice, and nothing is shared.
         r.dl_ready.push(("nope.bin".into(), vec![1, 2, 3]));
         let _ = r.download_ready().unwrap();
-        let _ = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], reply()).unwrap();
-        let _ = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], reply()).unwrap();
+        let _ = DataSource::parse(&mut r, &mut exact_data_seam::Store::default(), "downloadReady", &[], reply()).unwrap();
+        let _ = DataSource::parse(&mut r, &mut exact_data_seam::Store::default(), "downloadReady", &[], reply()).unwrap();
         let refused = Outcome::Storage(br#"{"version":1,"error":"disk full"}"#.to_vec());
-        let end = DataSource::parse(&mut r, &mut exact_runner::Store::default(), "downloadReady", &[], refused).unwrap();
+        let end = DataSource::parse(&mut r, &mut exact_data_seam::Store::default(), "downloadReady", &[], refused).unwrap();
         assert!(matches!(end, Answer::Now(super::Value::List(l)) if l.is_empty()));
         assert!(r.dl_out.is_none());
     }

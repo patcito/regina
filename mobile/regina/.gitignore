@@ -2,6 +2,9 @@
 /.vendor/
 /.exact/
 /target/
+/gpu/target/
+/data/target/
+/logic/target/
 /dist/
 /node_modules/
 /app.contract.d.ts

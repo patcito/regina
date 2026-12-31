@@ -68,16 +68,33 @@
       "windows": "0"
     }
   },
-  "variants": {
-    "dev": {
-      "idSuffix": ".dev",
-      "name": "Regina Dev"
+  "packages": [
+    "@exact/barcode-scanner",
+    "@exact/notifications",
+    "@exact/clipboard"
+  ],
+  "grants": [
+    "clipboard.read",
+    "clipboard.write",
+    "fs.read app:/cache",
+    "media.camera",
+    "notifications.deliver"
+  ],
+  "permissions": {
+    "android.permission.CAMERA": "Scan a pairing QR code from a host.",
+    "android.permission.POST_NOTIFICATIONS": "Notify when a terminal session finishes or needs attention."
+  },
+  "apple": {
+    "permissions": {
+      "NSCameraUsageDescription": "Scan a pairing QR code from a host."
     }
   },
+  "surfaces": {
+    "terminal": "regina_gpu::Terminal"
+  },
   "rust": {
-    "data": {
-      "crate": "regina-data",
-      "type": "regina_data::Regina"
+    "module": {
+      "package": "regina-logic"
     }
   }
 }

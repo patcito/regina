@@ -99,28 +99,22 @@ else
   printf '%s\n' "$WANT_STAMP" > "$STAMP"
 fi
 
-run_bun() { # <dir> <args...>: bun in <dir>, under safewrap where the machine has it,
+run_cargo() { # <dir> <args...>: cargo in <dir>, under safewrap where the machine has it,
   # with Rust at the SDK's own toolchain (scripts/mobile/lib.sh, exact_rust)
   local dir="$1" rust; shift
   rust="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$DEST/rust-toolchain.toml" 2>/dev/null | head -1)"
   local pin=(); [ -n "$rust" ] && pin=(env RUSTUP_TOOLCHAIN="$rust" MISE_RUST_VERSION="$rust")
   if [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null; then
-    (cd "$dir" && safewrap ${pin[@]+"${pin[@]}"} bun --no-env-file "$@")
+    (cd "$dir" && safewrap ${pin[@]+"${pin[@]}"} cargo "$@")
   else
-    (cd "$dir" && ${pin[@]+"${pin[@]}"} bun --no-env-file "$@")
+    (cd "$dir" && ${pin[@]+"${pin[@]}"} cargo "$@")
   fi
 }
 
 if [ "$INSTALL" = 1 ]; then
-  command -v bun >/dev/null || die "bun is required (https://bun.sh)"
-  run_bun "$DEST" install --frozen-lockfile
-  # The shim's seed is the SDK's path relative to the app, so it only works
-  # for the default location.
-  if [ "$DEST" = "$APP_DIR/.vendor/exact" ]; then
-    run_bun "$APP_DIR" .vendor/exact/scripts/exact.mjs new --update .
-    [ -x "$APP_DIR/exact.mjs" ] || die "exact new --update wrote no $APP_DIR/exact.mjs"
-  else
-    echo "EXACT_SDK_DIR is not the default: run 'EXACT=$DEST bun <your exact.mjs>' yourself"
-  fi
+  command -v cargo >/dev/null || die "cargo is required (https://rustup.rs)"
+  # Exact 3 ships its CLI and web bake tool as Rust crates (`exact-cli`, `exact-web-bake`).
+  run_cargo "$DEST" build --release -p exact-cli -p exact-web-bake
+  [ -x "$DEST/target/release/exact" ] || die "exact-cli build produced no $DEST/target/release/exact"
 fi
 echo "exact sdk ready: $DEST ($PIN)"

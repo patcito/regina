@@ -40,6 +40,8 @@ icons
   icon.status-done = icon(sf "checkmark.circle", svg "icons/status-done.svg")
   icon.status-running = icon(sf "smallcircle.filled.circle", svg "icons/status-running.svg")
   icon.status-idle = icon(sf "minus.circle", svg "icons/status-idle.svg")
+  icon.spinner = icon(svg "icons/spinner-filled.svg")
+  icon.program = icon(svg "icons/set-terminal.svg")
 
 theme
   // The glyph on a session's or a setting's colour tile, and on the armed key's accent fill.

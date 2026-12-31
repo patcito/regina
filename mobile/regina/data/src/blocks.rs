@@ -9,7 +9,7 @@ use crate::shapes::{
     BlockGuiAction, BlockGuiCrumb, BlockGuiRow, BlockPaneRow, BlockTuiLine, BlockTypeRow,
     BlocksView, ContractValue,
 };
-use exact_runner::Value;
+use exact_data_seam::Value;
 use regina_app::blocks::BlockParadigm;
 use regina_app::core::AppCore;
 use serde_json::json;

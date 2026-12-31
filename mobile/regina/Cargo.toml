@@ -1,0 +1,17 @@
+# Root Cargo manifest beside app.json for Exact 3 GPU surface discovery (gpu-module.md).
+[workspace]
+exclude = ["data", "logic", "gpu", ".vendor"]
+
+[package]
+name = "regina-surfaces"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+path = "gpu/bridge.rs"
+
+[dependencies]
+exact-gpu-surface = { path = ".vendor/exact/gpu/surface" }
+regina-gpu = { path = "gpu" }

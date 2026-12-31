@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use exact_runner::Native;
+use exact_data_seam::Native;
 use regina_app::backend::TermStream;
 use regina_app::model::{Status, Terminal, TerminalKey, Transport, Workspace};
 use regina_app::real::{
