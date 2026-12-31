@@ -20,7 +20,7 @@
 //!   back through `notifyClicks(now)` (the oldest, `TrayIn` with the token as
 //!   `arg`) until `notifyClickAck(seq)`.
 
-use exact_runner::{DataError, Value};
+use exact_data_seam::{DataError, Value};
 use regina_app::attention;
 use regina_app::keyedit;
 use regina_app::keymap::{self, Action, Binding, Chord};

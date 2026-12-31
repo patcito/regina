@@ -10,7 +10,7 @@
 //! against that folder (`fs.readFile`, `fs.atomicWriteFile`, ...), so what is
 //! listed after a restart is only what was really written.
 
-use exact_runner::{Answer, DataSource, Outcome, Store, Value};
+use exact_data_seam::{Answer, DataSource, Outcome, Store, Value};
 use regina_data::Regina;
 use serde_json::json;
 use std::path::PathBuf;

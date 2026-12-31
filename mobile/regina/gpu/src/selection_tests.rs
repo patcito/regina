@@ -6,12 +6,12 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use exact_gpu::{InputEvent, PointerKind, PointerPhase, Surface, Value};
+use exact_gpu_surface::{Input, Modifiers, Phase as PointerPhase, Pointer, PointerKind};
 use regina_frame::gesture::LONG_PRESS_MS;
 use regina_frame::{Attrs, Frame};
 use regina_terminal::{RecordingLink, Settings, StreamEvent, TerminalSession};
 
-use crate::Terminal;
+use crate::{Terminal, default_args};
 
 /// The round trip simulated: 150 ms, half each way.
 const RTT_MS: f64 = 150.0;
@@ -47,11 +47,7 @@ impl Rig {
     }
 
     fn bind(&mut self, f: Frame) {
-        self.t.bind(
-            &[Value::str(&f.encode()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(""), Value::Number(0.0), Value::str("cover")],
-            None,
-        )
-        .unwrap();
+        self.t.apply_args(&default_args(&f.encode())).unwrap();
         self.bound.push((self.now, f));
     }
 
@@ -102,39 +98,28 @@ impl Rig {
     }
 
     fn mouse(&mut self, phase: PointerPhase, (x, y): (f32, f32), buttons: u32, shift: bool) {
-        self.t.input(&InputEvent::Pointer {
-            id: 0,
-            phase,
-            x,
-            y,
-            dx: 0.0,
-            dy: 0.0,
+        self.t.now_ms = self.t.now_ms.max(self.now);
+        let button = if buttons & 2 != 0 { 2 } else if buttons & 4 != 0 { 1 } else { 0 };
+        self.t.handle_input(Input::Pointer(Pointer {
             kind: PointerKind::Mouse,
-            buttons,
-            shift_key: shift,
-            ctrl_key: false,
-            alt_key: false,
-            meta_key: false,
-            at_ms: self.now,
-        });
+            phase,
+            at: [x, y],
+            contact: 0,
+            button,
+            modifiers: Modifiers { shift, ..Modifiers::default() },
+        }));
     }
 
     fn finger(&mut self, phase: PointerPhase, (x, y): (f32, f32)) {
-        self.t.input(&InputEvent::Pointer {
-            id: 7,
-            phase,
-            x,
-            y,
-            dx: 0.0,
-            dy: 0.0,
+        self.t.now_ms = self.t.now_ms.max(self.now);
+        self.t.handle_input(Input::Pointer(Pointer {
             kind: PointerKind::Touch,
-            buttons: 0,
-            shift_key: false,
-            ctrl_key: false,
-            alt_key: false,
-            meta_key: false,
-            at_ms: self.now,
-        });
+            phase,
+            at: [x, y],
+            contact: 7,
+            button: 0,
+            modifiers: Modifiers::default(),
+        }));
     }
 }
 

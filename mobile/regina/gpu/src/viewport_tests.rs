@@ -3,7 +3,7 @@
 //! frames of a real terminal session sized by the core (`Resized`: the frame says FITTED), with a
 //! Claude-Code-like screen in it, at a Pixel's 390 points across and three pixels a point.
 
-use exact_gpu::{InputEvent, PointerKind, PointerPhase, Surface, Value};
+use exact_gpu_surface::{Args, Input, Modifiers, Phase as PointerPhase, Pointer, PointerKind, Wheel};
 use regina_frame::gesture::LONG_PRESS_MS;
 use regina_frame::msg::{Msg, split_origin};
 use regina_frame::viewport::{self as vp, MIN_READABLE_CELL};
@@ -39,16 +39,26 @@ fn write(s: &mut TerminalSession<RecordingLink>, bytes: &[u8]) -> Frame {
     s.frame()
 }
 
-fn inputs(f: &Frame, view_font: Option<f32>) -> Vec<Value> {
-    let mut v = vec![Value::str(&f.encode()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(""), Value::Number(0.0), Value::str("cover")];
-    if let Some(vf) = view_font {
-        v.push(Value::Number(vf as f64));
-    }
-    v
+fn inputs(f: &Frame, view_font: Option<f32>) -> Args {
+    Args::default()
+        .with_string("frame", f.encode())
+        .with_number("font", 13.0)
+        .with_number("padding", 4.0)
+        .with_boolean("focused", true)
+        .with_boolean("scrollbar", true)
+        .with_number("padding_y", 4.0)
+        .with_number("cell_width", 1.0)
+        .with_number("scroll_speed", 1.0)
+        .with_boolean("ligatures", false)
+        .with_string("family", "")
+        .with_string("bg", "")
+        .with_number("bg_opacity", 0.0)
+        .with_string("bg_fit", "cover")
+        .with_number("view_font", f64::from(view_font.unwrap_or(0.0)))
 }
 
 fn bind(t: &mut Terminal, f: &Frame) {
-    t.bind(&inputs(f, None), None).unwrap();
+    t.apply_args(&inputs(f, None)).unwrap();
 }
 
 /// Lets the viewport ease to where it is going, as the display's frames would; the number of steps.
@@ -73,7 +83,15 @@ fn shown(t: &Terminal) -> ((u16, u16), (u16, u16)) {
 }
 
 fn touch(t: &mut Terminal, id: u32, phase: PointerPhase, x: f32, y: f32, at: f64) {
-    t.input(&InputEvent::Pointer { id, phase, x, y, dx: 0.0, dy: 0.0, kind: PointerKind::Touch, buttons: 0, shift_key: false, ctrl_key: false, alt_key: false, meta_key: false, at_ms: at });
+    t.now_ms = t.now_ms.max(at);
+    t.handle_input(Input::Pointer(Pointer {
+        kind: PointerKind::Touch,
+        phase,
+        at: [x, y],
+        contact: id as u8,
+        button: 0,
+        modifiers: Modifiers::default(),
+    }));
 }
 
 fn sent(t: &mut Terminal) -> Vec<Msg> {
@@ -316,7 +334,7 @@ fn pan_and_zoom_are_clamped() {
     assert!(sent(&mut t).contains(&Msg::ViewFont(regina_frame::metrics::MIN_FONT)));
     // The setting comes back as the input: kept.
     let f = s.frame();
-    t.bind(&inputs(&f, Some(regina_frame::metrics::MIN_FONT)), None).unwrap();
+    let _ = t.apply_args(&inputs(&f, Some(regina_frame::metrics::MIN_FONT)));
     assert_eq!(t.view_font, regina_frame::metrics::MIN_FONT);
     assert!(t.cam.is_some_and(|c| c.cell.0 < MIN_READABLE_CELL), "the size chosen wins over the default");
 }
@@ -490,7 +508,15 @@ fn reading_the_viewport_is_not_a_focus_and_a_tap_is() {
     t.tap_focus_due(30_050.0 + regina_frame::gesture::MULTI_TAP_MS + 1.0);
     assert_eq!(views(&mut t), 1, "a tap is a focus");
     // A wheel (a trackpad over the desktop's canvas) is reading: it never says `focused` again.
-    t.input(&InputEvent::Wheel { dx: 0.0, dy: 40.0, x: 100.0, y: 100.0, ctrl_key: false, shift_key: false, alt_key: false, meta_key: false, at_ms: 40_000.0 });
+    t.now_ms = 40_000.0;
+    t.handle_input(Input::Wheel(Wheel {
+        at: [100.0, 100.0],
+        delta: [0.0, 40.0],
+        precise: true,
+        phase: None,
+        modifiers: Modifiers::default(),
+        momentum: false,
+    }));
     assert_eq!(views(&mut t), 0, "a wheel is not a focus");
 }
 

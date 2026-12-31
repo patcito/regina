@@ -8,7 +8,7 @@
 //! `via` command that stands in for ssh and runs the remote line in a shell
 //! (the real ssh and a real sshd are covered in regina-client's tests).
 
-use exact_runner::{Answer, DataSource, Outcome, Store, Value};
+use exact_data_seam::{Answer, DataSource, Outcome, Store, Value};
 use regina_data::Regina;
 use std::path::{Path, PathBuf};
 use std::process::Command;

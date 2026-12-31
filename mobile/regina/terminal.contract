@@ -26,6 +26,10 @@
 //   phone         phone layout: the canvas has no system context menu (its long press is its own, and the selection bar
 //                 replaces the menu, docs/selection.md), and the text-only grid selects on long press and drag
 
+type Page = {
+  platform: string,
+}
+
 type Span = {
   col: number,
   text: string,
@@ -118,6 +122,7 @@ component TerminalCanvas:
     bgFit: string
     tapLinks: bool
     phone: bool
+  resource page = exactPage() as shape Page
   // The text-only grid's last press: its row and when (a double press selects).
   state pressRow = -1
   state pressAt = -1000
@@ -211,9 +216,10 @@ component TerminalCanvas:
           onMessage(`tap-wait ${max(0, floor((e.clientX - frame(`tline-${terminalKey}-${row}`).x) / (fontSize * 0.6)))} ${row}`)
   view:
     if frame != "":
-      if phone:
+      if phone || page.platform == "ios" || page.platform == "android":
         canvas id="term-canvas"
           surface=terminal(frame=frame, font=fontSize, padding=padding, focused=true, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures, family=fontFamily, bg=bgImage, bg_opacity=bgOpacity, bg_fit=bgFit, view_font=viewFont)
+          inputmode="text"
           message=heard
           flex=1
           min-height=0
@@ -222,6 +228,7 @@ component TerminalCanvas:
       else:
         canvas id="term-canvas"
           surface=terminal(frame=frame, font=fontSize, padding=padding, focused=true, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures, family=fontFamily, bg=bgImage, bg_opacity=bgOpacity, bg_fit=bgFit, view_font=viewFont)
+          inputmode="text"
           message=heard
           contextmenu=menu
           contextPopover="term-ctx"
@@ -229,6 +236,27 @@ component TerminalCanvas:
           min-height=0
           aria-label="Terminal"
           testId=`canvas-${terminalKey}`
+    elif phone || page.platform == "ios" || page.platform == "android":
+      scroll id=`grid-${terminalKey}` flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`:
+        for l in lines key=l.row:
+          button appearance="none" display="flex" white-space="pre" min-height=(fontSize * lineHeight) id=`tline-${terminalKey}-${l.row}` pointerdown=lineDown(l.row) pointermove=lineMove pointerup=lineUp pointercancel=lineCancel press=linePressed(l.row) aria-label=`Terminal line ${l.row}` testId=`line-${terminalKey}-${l.row}`:
+            for sp in l.spans key=sp.col:
+              text sp.text font-family=(fontFamily == "System Mono" ? "ui-monospace, monospace" : `${fontFamily}, ui-monospace, monospace`)
+                font-size=fontSize
+                line-height=lineHeight
+                white-space="pre"
+                color=sp.fg
+                background-color=sp.bg
+                font-weight=(sp.bold ? 700 : 400)
+                text-decoration=(sp.underline ? "underline" : "none")
+            if l.row == cursorRow:
+              view width=(cursorShape == "bar" ? 2 : fontSize * 0.6)
+                height=(cursorShape == "underline" ? 2 : fontSize * lineHeight)
+                align-self=(cursorShape == "underline" ? "flex-end" : "auto")
+                background-color=cursor
+                opacity=0.8
+                aria-hidden=true
+                testId=`cursor-${terminalKey}`
     else:
       scroll id=`grid-${terminalKey}` contextmenu=gridMenu contextPopover="term-ctx" flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`:
         for l in lines key=l.row:
@@ -285,6 +313,7 @@ component PaneCanvas:
     bgImage: string
     bgOpacity: number
     bgFit: string
+  resource page = exactPage() as shape Page
   action heard(t: string):
     onMessage(terminalKey, t)
   // A secondary click opens the terminal's menu, unless the program has the mouse and Shift is not held (the click is then its own).
@@ -293,15 +322,47 @@ component PaneCanvas:
       preventDefault()
   view:
     if frame != "":
-      canvas id="term-canvas"
-        surface=terminal(frame=frame, font=fontSize, padding=padding, focused=focused, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures, family=fontFamily, bg=bgImage, bg_opacity=bgOpacity, bg_fit=bgFit, view_font=viewFont)
-        message=heard
-        contextmenu=menu
-        contextPopover="term-ctx"
-        flex=1
-        min-height=0
-        aria-label="Terminal"
-        testId=`canvas-${terminalKey}`
+      if page.platform == "ios" || page.platform == "android":
+        canvas id="term-canvas"
+          surface=terminal(frame=frame, font=fontSize, padding=padding, focused=focused, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures, family=fontFamily, bg=bgImage, bg_opacity=bgOpacity, bg_fit=bgFit, view_font=viewFont)
+          inputmode="text"
+          message=heard
+          flex=1
+          min-height=0
+          aria-label="Terminal"
+          testId=`canvas-${terminalKey}`
+      else:
+        canvas id="term-canvas"
+          surface=terminal(frame=frame, font=fontSize, padding=padding, focused=focused, scrollbar=scrollbar, padding_y=paddingY, cell_width=cellWidth, scroll_speed=scrollSpeed, ligatures=ligatures, family=fontFamily, bg=bgImage, bg_opacity=bgOpacity, bg_fit=bgFit, view_font=viewFont)
+          inputmode="text"
+          message=heard
+          contextmenu=menu
+          contextPopover="term-ctx"
+          flex=1
+          min-height=0
+          aria-label="Terminal"
+          testId=`canvas-${terminalKey}`
+    elif page.platform == "ios" || page.platform == "android":
+      scroll id=`grid-${terminalKey}` flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`:
+        for l in lines key=l.row:
+          row white-space="pre" min-height=(fontSize * lineHeight) testId=`line-${terminalKey}-${l.row}`:
+            for sp in l.spans key=sp.col:
+              text sp.text font-family=(fontFamily == "System Mono" ? "ui-monospace, monospace" : `${fontFamily}, ui-monospace, monospace`)
+                font-size=fontSize
+                line-height=lineHeight
+                white-space="pre"
+                color=sp.fg
+                background-color=sp.bg
+                font-weight=(sp.bold ? 700 : 400)
+                text-decoration=(sp.underline ? "underline" : "none")
+            if l.row == cursorRow:
+              view width=(cursorShape == "bar" ? 2 : fontSize * 0.6)
+                height=(cursorShape == "underline" ? 2 : fontSize * lineHeight)
+                align-self=(cursorShape == "underline" ? "flex-end" : "auto")
+                background-color=cursor
+                opacity=0.8
+                aria-hidden=true
+                testId=`cursor-${terminalKey}`
     else:
       scroll id=`grid-${terminalKey}` contextmenu=menu contextPopover="term-ctx" flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Output" testId=`canvas-${terminalKey}`:
         for l in lines key=l.row:
@@ -323,3 +384,39 @@ component PaneCanvas:
                 opacity=0.8
                 aria-hidden=true
                 testId=`cursor-${terminalKey}`
+
+// Static theme preview (Settings > Themes and theme picker): styled text rows only, no GPU surface.
+component TerminalPreview:
+  props:
+    terminalKey: string
+    lines: Line[]
+    background: string
+    foreground: string
+    cursor: string
+    cursorCol: number
+    cursorRow: number
+    fontFamily: string
+    fontSize: number
+    lineHeight: number
+    cursorShape: string
+  view:
+    scroll id=`grid-${terminalKey}` flex=1 min-height=0 padding=8 background-color=background aria-label="Terminal Preview" testId=`canvas-${terminalKey}`:
+      for l in lines key=l.row:
+        row white-space="pre" min-height=(fontSize * lineHeight) testId=`line-${terminalKey}-${l.row}`:
+          for sp in l.spans key=sp.col:
+            text sp.text font-family=(fontFamily == "System Mono" ? "ui-monospace, monospace" : `${fontFamily}, ui-monospace, monospace`)
+              font-size=fontSize
+              line-height=lineHeight
+              white-space="pre"
+              color=sp.fg
+              background-color=sp.bg
+              font-weight=(sp.bold ? 700 : 400)
+              text-decoration=(sp.underline ? "underline" : "none")
+          if l.row == cursorRow:
+            view width=(cursorShape == "bar" ? 2 : fontSize * 0.6)
+              height=(cursorShape == "underline" ? 2 : fontSize * lineHeight)
+              align-self=(cursorShape == "underline" ? "flex-end" : "auto")
+              background-color=cursor
+              opacity=0.8
+              aria-hidden=true
+              testId=`cursor-${terminalKey}`

@@ -1,1 +1,1 @@
-42fba860f605a9a7d387ef1a1c3f1c7e74636bc2 expo/exact 2026-12-27 exact3-main "Use wasm-bindgen 0.2.130 across the graphics and game builds"
+8d24f2aeaffd5a65132188aad715047112f0b04b expo/exact 2026-12-31 exact3-main "The uniform renderer takes up a late picture when it is within a screen (#16974)"

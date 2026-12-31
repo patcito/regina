@@ -4,7 +4,7 @@
 //! store. The Exact runtime is left out: the test asks the sources itself,
 //! with a scratch store, driving the storage round trips the way the host does.
 
-use exact_runner::{Answer, DataSource, Outcome, Store, Value};
+use exact_data_seam::{Answer, DataSource, Outcome, Store, Value};
 use regina_data::Regina;
 use std::path::{Path, PathBuf};
 use std::process::Command;

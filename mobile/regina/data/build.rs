@@ -2,20 +2,22 @@
 //! view is a compile error here rather than a record built one position off.
 //!
 //! Also bakes the release version into the binary as `REGINA_APP_VERSION`
-//! (read by `setup::app_version` for the update notice). A `REGINA_APP_VERSION`
-//! in the environment wins: package-linux and package-macos export it and it
-//! does reach Exact's cargo (checked by behaviour: a binary built with 0.1.99
-//! in the environment is up to date against a 0.1.40 release, the notice shows
-//! no update). When it is not set (a build by hand, CI, an Arch build) the
-//! version is read where it already lives, the core's Cargo.toml that
-//! `scripts/bump-version.sh` writes (the PKGBUILD's pkgver), so the notice
-//! still knows what it runs. A checkout without the core (a source tarball of
-//! the app alone) bakes nothing: the notice then asks the package manager, or
-//! stays silent.
+//! (read by `setup::app_version` for the update notice).
 
 fn main() {
-    contract::build_rust(std::path::Path::new("../app.contract")).expect("contract rust");
-    contract::build_module_rust(std::path::Path::new("../app.contract")).expect("module bindings");
+    let app_contract = std::path::Path::new("../app.contract");
+    let graph = contract::source_graph(app_contract);
+    for src in &graph.sources {
+        println!("cargo:rerun-if-changed={}", src.path.display());
+    }
+    println!("cargo:rerun-if-changed=../app.contract");
+    println!("cargo:rerun-if-changed=../terminal.contract");
+    println!("cargo:rerun-if-changed=../app.json");
+    let (plan, call_records) = contract::compile_path_for_rust(app_contract)
+        .unwrap_or_else(|errs| panic!("compile app.contract for rust shapes:\n{}", contract::format_compile_errors(&errs)));
+    let shapes = contract::rust(&plan, &call_records).expect("generate rust shapes");
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    std::fs::write(out_dir.join("shapes.rs"), shapes).expect("write shapes.rs");
 
     println!("cargo:rerun-if-env-changed=REGINA_APP_VERSION");
     let manifest = std::path::Path::new("../../../server/Cargo.toml");
@@ -50,7 +52,6 @@ fn git_sha() {
         let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some();
         Some(if dirty { format!("{sha}-dirty") } else { sha })
     });
-    // A new commit moves HEAD or the branch it names: build again then.
     for path in ["HEAD", "packed-refs"] {
         if let Some(p) = git(&["rev-parse", "--git-path", path]) {
             println!("cargo:rerun-if-changed={p}");

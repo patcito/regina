@@ -15,7 +15,7 @@
 //! `REGINA_NO_TRAY=1` and the screens' own test run (`REGINA_SETTINGS_FILE=off`)
 //! never put an icon on the bus. Other platforms answer the same and do nothing.
 
-use exact_runner::{DataError, Value};
+use exact_data_seam::{DataError, Value};
 
 use crate::shapes::{ContractValue, Reply, TrayIn};
 use crate::{flag, number, text};

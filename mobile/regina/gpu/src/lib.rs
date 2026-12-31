@@ -17,9 +17,18 @@
 //! `font` and `cellWidth`/`cellHeight` in points.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
-use exact_gpu::wgpu;
-use exact_gpu::{Frame as GpuFrame, InputEvent, Lifecycle, PointerKind, PointerPhase, Registry, Surface, SurfaceError, SurfaceWaker, Value};
+use exact_gpu_surface::device::{
+    AddressMode, BufferDesc, BufferUsage, ByteRange, Filter, Kind, Rect, SampleCount, Sampler,
+    SamplerDesc, Size, TextureDesc, TextureUsage, TextureView,
+};
+use exact_gpu_surface::{
+    Arg, Args, BindGroup, Binding, BindingKind, BindingLayout, BindingResource, Blend, Buffer,
+    Command, Cx, Edit, Format, Gpu as SurfaceGpu, Handle, Input, Key, Modifiers, Next,
+    Phase as SurfacePhase, Pipeline, PointerKind, Refusal, Rows, Stages, Surface,
+    Texture, Topology, VertexBuffer, VertexFormat, View as SurfaceView, Waker, wgsl,
+};
 use regina_frame::gesture::{Gesture, MULTI_TAP_MS, Phase, View as GestureView};
 use regina_frame::metrics::{Insets, Layout, clamp_font};
 use regina_frame::msg::{self as msgs, KeyAction, Msg, mods, view};
@@ -76,17 +85,88 @@ fn instances(quads: &[Quad]) -> Vec<u8> {
     out
 }
 
-struct Gpu {
-    format: wgpu::TextureFormat,
-    pipeline: wgpu::RenderPipeline,
+/// Terminal quad pipeline + optional background image pipeline, compiled ahead of time by Exact 3.
+const TERMINAL_BINDINGS: &[BindingLayout] = &[
+    BindingLayout {
+        binding: 0,
+        visibility: Stages::VertexFragment,
+        kind: BindingKind::Uniform,
+    },
+    BindingLayout {
+        binding: 1,
+        visibility: Stages::Fragment,
+        kind: BindingKind::Texture,
+    },
+];
 
-    uniform: wgpu::Buffer,
-    atlas: wgpu::Texture,
-    atlas_size: (u32, u32),
+const BACKGROUND_BINDINGS: &[BindingLayout] = &[
+    BindingLayout {
+        binding: 0,
+        visibility: Stages::VertexFragment,
+        kind: BindingKind::Uniform,
+    },
+    BindingLayout {
+        binding: 1,
+        visibility: Stages::Fragment,
+        kind: BindingKind::Texture,
+    },
+    BindingLayout {
+        binding: 2,
+        visibility: Stages::Fragment,
+        kind: BindingKind::Sampler,
+    },
+];
+
+const TERMINAL_PIPELINES: [Pipeline; 2] = [
+    Pipeline {
+        wgsl: wgsl!("terminal.wgsl"),
+        vertex: "vs",
+        fragment: "fs",
+        instance: &[
+            VertexFormat::Float32x4,
+            VertexFormat::Float32x4,
+            VertexFormat::Float32x4,
+            VertexFormat::Uint32,
+            VertexFormat::Float32,
+        ],
+        bindings: TERMINAL_BINDINGS,
+        topology: Topology::TriangleStrip,
+        blend: Blend::Over,
+    },
+    Pipeline {
+        wgsl: wgsl!("background.wgsl"),
+        vertex: "vs",
+        fragment: "fs",
+        instance: &[],
+        bindings: BACKGROUND_BINDINGS,
+        topology: Topology::TriangleStrip,
+        blend: Blend::Over,
+    },
+];
+
+/// The terminal surface's declared arguments (Exact 3 `Surface::ARGS`).
+const TERMINAL_ARGS: &[Arg] = &[
+    Arg::string("frame"),
+    Arg::number("font"),
+    Arg::number("padding"),
+    Arg::boolean("focused"),
+    Arg::boolean("scrollbar"),
+    Arg::number("padding_y"),
+    Arg::number("cell_width"),
+    Arg::number("scroll_speed"),
+    Arg::boolean("ligatures"),
+    Arg::string("family"),
+    Arg::string("bg"),
+    Arg::number("bg_opacity"),
+    Arg::string("bg_fit"),
+    Arg::number("view_font"),
+];
+
+struct GpuState {
+    uniform: Handle<Buffer>,
+    atlas: Option<(Handle<Texture>, Handle<TextureView>, Handle<BindGroup>, (u32, u32))>,
     atlas_generation: Option<u64>,
-    bind: wgpu::BindGroup,
-    vertices: wgpu::Buffer,
-    capacity: u64,
+    vertices: VertexBuffer,
 }
 
 /// The terminal canvas.
@@ -118,6 +198,11 @@ pub struct Terminal {
     out: VecDeque<String>,
     held: u16,
     now_ms: f64,
+    /// Offset subtracted from `view.time` when waking from `Next::Rest` / `Next::At` on pointer down
+    /// so stale draw timestamps never inflate tap durations into false long-presses.
+    clock_shift_ms: f64,
+    resting: bool,
+    resync_on_draw: bool,
     /// When the last scroll happened (the indicator fades after it).
     scrolled_at: f64,
     /// The cell under a mouse with no button down, and when it moved there (a link under it is underlined).
@@ -136,11 +221,15 @@ pub struct Terminal {
     bg_opacity: f32,
     bg_fit: Fit,
     background: Option<Background>,
-    gpu: Option<Gpu>,
-    waker: Option<SurfaceWaker>,
+    gpu: Option<GpuState>,
+    waker: Option<Waker>,
     published: Option<String>,
-    error: Option<SurfaceError>,
-    /// COMPAT W7a: the host shows the canvas (Exact's `Lifecycle` Hidden/Visible:
+    /// Mouse buttons currently held on the canvas (bit 0 = primary, bit 1 = middle, bit 2 = secondary).
+    mouse_buttons: u32,
+    /// Uncommitted IME composition draft and its marked UTF-16 range.
+    ime_draft: String,
+    ime_marked: [u32; 2],
+    /// COMPAT W7a: the host shows the canvas (Exact 3 `Input::Visibility`:
     /// the app in the background, the window minimised or covered).
     shown: bool,
     /// The window has the system's focus (Exact's Interrupted/Resumed on the
@@ -240,6 +329,9 @@ impl Default for Terminal {
             out: VecDeque::new(),
             held: 0,
             now_ms: 0.0,
+            clock_shift_ms: 0.0,
+            resting: true,
+            resync_on_draw: false,
             scrolled_at: f64::NEG_INFINITY,
             hover: None,
             hovered_at: f64::NEG_INFINITY,
@@ -249,7 +341,9 @@ impl Default for Terminal {
             gpu: None,
             waker: None,
             published: None,
-            error: None,
+            mouse_buttons: 0,
+            ime_draft: String::new(),
+            ime_marked: [0, 0],
             shown: true,
             window_focus: true,
             view_sent: None,
@@ -826,22 +920,27 @@ impl Terminal {
         })
     }
 
-    fn pointer(&mut self, id: u32, phase: PointerPhase, x: f32, y: f32, at: f64) {
-        match phase {
-            PointerPhase::Down => self.touches += 1,
-            PointerPhase::Up | PointerPhase::Cancel => self.touches = self.touches.saturating_sub(1),
-            PointerPhase::Move => {}
-        }
+    fn pointer(&mut self, id: u32, phase: SurfacePhase, x: f32, y: f32, at: f64) {
+        let phase = match phase {
+            SurfacePhase::Down => {
+                self.touches += 1;
+                Phase::Down
+            }
+            SurfacePhase::Move => Phase::Move,
+            SurfacePhase::Up => {
+                self.touches = self.touches.saturating_sub(1);
+                Phase::Up
+            }
+            SurfacePhase::Cancel => {
+                self.touches = self.touches.saturating_sub(1);
+                Phase::Cancel
+            }
+            SurfacePhase::Hover | SurfacePhase::Leave => return,
+        };
         let frame = self.frame.clone();
         let link = |c: u16, r: u16| frame.link_at(c, r).map(|l| l.uri.clone());
         let blank = |c: u16, r: u16| frame.cell(c, r).is_none_or(|cell| cell.text.trim().is_empty());
         let Some(view) = self.gesture_view(&link, &blank) else { return };
-        let phase = match phase {
-            PointerPhase::Down => Phase::Down,
-            PointerPhase::Move => Phase::Move,
-            PointerPhase::Up => Phase::Up,
-            PointerPhase::Cancel => Phase::Cancel,
-        };
         let zoom = (self.gesture.zoom(), self.gesture.view_zoom());
         let msgs = self.gesture.pointer(&view, id, phase, x, y, at);
         if msgs.iter().any(|m| matches!(m, Msg::Mouse { action: msgs::MouseAction::Press, .. })) {
@@ -893,30 +992,36 @@ impl Terminal {
         }
     }
 
-    fn mouse(&mut self, phase: PointerPhase, buttons: u32, held: u16, x: f32, y: f32, at: f64) {
+    fn mouse(&mut self, phase: SurfacePhase, buttons: u32, held: u16, x: f32, y: f32, at: f64) {
+        if phase == SurfacePhase::Leave {
+            if self.hover.take().is_some() {
+                self.hovered_at = at;
+            }
+            return;
+        }
         // The scroll thumb: a press on its strip takes the pointer until the button is up.
         match phase {
-            PointerPhase::Down if buttons & 1 != 0 && self.on_scroll_strip(x) => {
+            SurfacePhase::Down if buttons & 1 != 0 && self.on_scroll_strip(x) => {
                 self.bar_drag = true;
                 self.scroll_thumb_to(y);
                 return;
             }
-            PointerPhase::Move if self.bar_drag && buttons & 1 != 0 => {
+            SurfacePhase::Move if self.bar_drag && buttons & 1 != 0 => {
                 self.scroll_thumb_to(y);
                 return;
             }
-            PointerPhase::Up | PointerPhase::Cancel if self.bar_drag => {
+            SurfacePhase::Up | SurfacePhase::Cancel if self.bar_drag => {
                 self.bar_drag = false;
                 return;
             }
-            PointerPhase::Move if self.bar_drag => {
+            SurfacePhase::Move if self.bar_drag => {
                 // The button went up where nothing saw it.
                 self.bar_drag = false;
             }
             _ => {}
         }
         // A mouse moving with no button down is a hover: the link under it is underlined.
-        if buttons == 0 && phase == PointerPhase::Move {
+        if (buttons == 0 && phase == SurfacePhase::Move) || phase == SurfacePhase::Hover {
             let cell = self.layout.filter(|l| l.contains(x, y)).map(|l| l.cell_at(x, y, 0.0));
             if cell != self.hover {
                 self.hover = cell;
@@ -929,10 +1034,11 @@ impl Terminal {
         let blank = |_: u16, _: u16| false;
         let Some(view) = self.gesture_view(&link, &blank) else { return };
         let phase = match phase {
-            PointerPhase::Down => Phase::Down,
-            PointerPhase::Move => Phase::Move,
-            PointerPhase::Up => Phase::Up,
-            PointerPhase::Cancel => Phase::Cancel,
+            SurfacePhase::Down => Phase::Down,
+            SurfacePhase::Move => Phase::Move,
+            SurfacePhase::Up => Phase::Up,
+            SurfacePhase::Cancel => Phase::Cancel,
+            SurfacePhase::Hover | SurfacePhase::Leave => return,
         };
         let msgs = self.gesture.mouse(&view, phase, buttons, held, x, y, at);
         self.drag = self.gesture.placing().map(|_| (x, y, true));
@@ -1001,79 +1107,44 @@ impl Terminal {
                 || self.frame.cells.iter().any(|c| c.attrs.has(regina_frame::Attrs::BLINK)))
     }
 }
-fn number(v: &Value, name: &str) -> Result<f32, SurfaceError> {
-    v.as_number().filter(|n| n.is_finite()).map(|n| n as f32).ok_or_else(|| SurfaceError(format!("terminal.{name}: expected a number")))
+fn number(args: &Args, name: &str) -> Result<f32, Refusal> {
+    let n = args.number(name)?;
+    if n.is_finite() {
+        Ok(n as f32)
+    } else {
+        Err(Refusal(format!("terminal.{name}: expected a finite number")))
+    }
 }
 
-impl Surface for Terminal {
-    fn set_waker(&mut self, waker: SurfaceWaker) {
-        self.waker = Some(waker);
-    }
+fn modifiers_bits(m: Modifiers) -> u16 {
+    (m.shift as u16 * mods::SHIFT)
+        | (m.control as u16 * mods::CTRL)
+        | (m.alt as u16 * mods::ALT)
+        | (m.meta as u16 * mods::SUPER)
+}
 
-    /// COMPAT W7a: the host says when the canvas is shown (the app in front,
-    /// the window not minimised or covered) and when its window has the focus
-    /// (Interrupted/Resumed on the desktops that report it). The terminal hears
-    /// how it is shown, and the core sizes it for the viewer in use.
-    fn lifecycle(&mut self, event: Lifecycle) {
-        let woke = match event {
-            Lifecycle::Hidden => {
-                self.shown = false;
-                false
-            }
-            Lifecycle::Visible => {
-                let was = self.shown;
-                self.shown = true;
-                !was
-            }
-            Lifecycle::Interrupted => {
-                self.window_focus = false;
-                false
-            }
-            Lifecycle::Resumed => {
-                let was = self.window_focus;
-                self.window_focus = true;
-                !was
-            }
-            _ => return,
-        };
-        if woke && self.blinking() {
-            self.repaint();
-        }
-        self.post_view(false);
+fn button_mask(button: u8) -> u32 {
+    match button {
+        0 => 1,
+        1 => 4,
+        2 => 2,
+        other if other < 31 => 1 << other,
+        _ => 0,
     }
+}
 
-    fn arguments(&self) -> Vec<(&'static str, Value)> {
-        vec![
-            ("frame", Value::str("")),
-            ("font", Value::Number(regina_frame::metrics::DEFAULT_FONT as f64)),
-            ("padding", Value::Number(4.0)),
-            ("focused", Value::Bool(true)),
-            ("scrollbar", Value::Bool(true)),
-            ("padding_y", Value::Number(4.0)),
-            ("cell_width", Value::Number(1.0)),
-            ("scroll_speed", Value::Number(1.0)),
-            ("ligatures", Value::Bool(false)),
-            ("family", Value::str("")),
-            ("bg", Value::str("")),
-            ("bg_opacity", Value::Number(0.0)),
-            ("bg_fit", Value::str("cover")),
-            ("view_font", Value::Number(0.0)),
-        ]
-    }
+fn is_srgb_format(format: Format) -> bool {
+    matches!(format, Format::Rgba8UnormSrgb | Format::Bgra8UnormSrgb)
+}
 
-    fn bind(&mut self, inputs: &[Value], _at_ms: Option<f64>) -> Result<(), SurfaceError> {
-        // `view_font` came last: a host bound with the 13 inputs before it draws the default viewport.
-        let (inputs, view_font) = match inputs {
-            [rest @ .., v] if inputs.len() == TERMINAL_ARITY => (rest, number(v, "view_font")?),
-            _ => (inputs, 0.0),
-        };
-        let [frame, font, padding, focused, scrollbar, padding_y, cell_width, scroll_speed, ligatures, family, bg, bg_opacity, bg_fit] = inputs else {
-            return Err(SurfaceError(format!("terminal: expected {TERMINAL_ARITY} inputs, got {}", inputs.len())));
-        };
+impl Terminal {
+    /// Applies a new set of Exact 3 `Args` (used by `Surface::args` and unit tests).
+    pub fn apply_args(&mut self, args: &Args) -> Result<(), Refusal> {
+        let view_font = number(args, "view_font")?;
         let view_font = if view_font > 0.0 { clamp_font(view_font) } else { 0.0 };
-        let bg = bg.as_str().ok_or_else(|| SurfaceError("terminal.bg: expected a string".into()))?.to_string();
-        let bg_opacity = number(bg_opacity, "bg_opacity")?.clamp(0.0, 1.0);
-        let bg_fit = match bg_fit.as_str().ok_or_else(|| SurfaceError("terminal.bg_fit: expected a string".into()))? {
+        let bg = args.string("bg")?.to_string();
+        let bg_opacity = number(args, "bg_opacity")?.clamp(0.0, 1.0);
+        let bg_fit = match args.string("bg_fit")? {
             "contain" => Fit::Contain,
             "stretch" => Fit::Stretch,
             _ => Fit::Cover,
@@ -1085,25 +1156,25 @@ impl Surface for Terminal {
         self.bg_path = bg;
         self.bg_opacity = bg_opacity;
         self.bg_fit = bg_fit;
-        self.scroll_speed = number(scroll_speed, "scroll_speed")?.clamp(0.1, 5.0);
-        let ligatures = ligatures.as_bool().ok_or_else(|| SurfaceError("terminal.ligatures: expected a boolean".into()))?;
-        let family = family.as_str().ok_or_else(|| SurfaceError("terminal.family: expected a string".into()))?.to_string();
-        let padding_y = number(padding_y, "padding_y")?.clamp(0.0, 64.0);
-        let cell_width = number(cell_width, "cell_width")?.clamp(0.8, 2.0);
-        let scrollbar = scrollbar.as_bool().ok_or_else(|| SurfaceError("terminal.scrollbar: expected a boolean".into()))?;
+        self.scroll_speed = number(args, "scroll_speed")?.clamp(0.1, 5.0);
+        let ligatures = args.boolean("ligatures")?;
+        let family = args.string("family")?.to_string();
+        let padding_y = number(args, "padding_y")?.clamp(0.0, 64.0);
+        let cell_width = number(args, "cell_width")?.clamp(0.8, 2.0);
+        let scrollbar = args.boolean("scrollbar")?;
         let scrollbar_changed = scrollbar != self.scrollbar;
         self.scrollbar = scrollbar;
-        let font = clamp_font(number(font, "font")?);
-        let padding = number(padding, "padding")?.clamp(0.0, 64.0);
-        let focused = focused.as_bool().ok_or_else(|| SurfaceError("terminal.focused: expected a boolean".into()))?;
-        let text = frame.as_str().ok_or_else(|| SurfaceError("terminal.frame: expected a string".into()))?;
+        let font = clamp_font(number(args, "font")?);
+        let padding = number(args, "padding")?.clamp(0.0, 64.0);
+        let focused = args.boolean("focused")?;
+        let text = args.string("frame")?;
         // Validate everything before changing what is drawn.
         // Identical encoded frame strings need neither a full Frame::decode nor a GPU repaint.
         let t0 = std::time::Instant::now();
         let decoded = if text.is_empty() || text == self.last_frame {
             None
         } else {
-            let f = Frame::decode(text).map_err(|e| SurfaceError(format!("terminal.frame: {e}")))?;
+            let f = Frame::decode(text).map_err(|e| Refusal(format!("terminal.frame: {e}")))?;
             self.last_frame.clear();
             self.last_frame.push_str(text);
             Some(f)
@@ -1118,16 +1189,10 @@ impl Surface for Terminal {
         let mut refit = false;
         let mut announce = false;
         if let Some(f) = decoded {
-            // A scroll moves the view over the same rows in the same grid. Another screen (a terminal
-            // opened in this canvas, its history arriving, a resize) is not one: it would show the
-            // indicator and draw every frame for over a second while the terminal opens.
             let scrolled = f.scroll.offset != self.frame.scroll.offset
                 && f.scroll.total == self.frame.scroll.total
                 && f.scroll.len == self.frame.scroll.len
                 && (f.cols, f.rows) == (self.frame.cols, self.frame.rows);
-            // A frame of another grid than the last one, and not this canvas's own: the canvas shows
-            // another terminal (a canvas kept while the terminal it draws changes), which has not
-            // heard this canvas's size. It is told again below.
             let grid = (f.cols, f.rows);
             misfit = grid != (self.frame.cols, self.frame.rows)
                 && self.gesture.zoom().is_none()
@@ -1135,8 +1200,6 @@ impl Surface for Terminal {
             if !self.fresh && !f.visually_eq(&self.frame) {
                 self.fresh = true;
             }
-            // Typing in a program that hides its cursor: the small change the viewport follows across.
-            // Only needed when a panned/zoomed viewport camera (`self.cam`) is active.
             if f.session != self.frame.session || (f.cols, f.rows) != (self.frame.cols, self.frame.rows) {
                 self.typed = None;
                 self.cam_pinned = None;
@@ -1154,8 +1217,6 @@ impl Surface for Terminal {
             if new_session {
                 self.session = f.session;
             }
-            // A fitted grid that changed (the core resized for another
-            // viewer) is drawn again at its scale; it is never a misfit.
             if f.mode(regina_frame::frame::modes::FITTED) {
                 misfit = false;
                 refit = regrid || fitted_changed;
@@ -1163,9 +1224,6 @@ impl Surface for Terminal {
                 refit = fitted_changed;
             }
             self.frame = f;
-            // The canvas's own selection gives way to the terminal's once the terminal applied the last
-            // message that moved it (never while a finger still places it), or another terminal or grid
-            // is shown, or the terminal never answered.
             if let Some(l) = &self.local {
                 let caught_up = !l.placing && self.frame.sel_ack >= l.seq;
                 let lost = !l.placing && self.now_ms - l.done_at > LOCAL_SELECTION_MS;
@@ -1173,19 +1231,16 @@ impl Surface for Terminal {
                     self.local = None;
                 }
             }
-            // The scrolls a drag to an edge posted are in the frame once it acknowledges the message after them.
             let top_now = self.frame.scroll.offset as i64 + self.frame.row_base;
             let shown = self.pending_top.is_some_and(|(top, seq)| seq != u32::MAX && (self.frame.sel_ack >= seq || top == top_now));
             if self.drag.is_none() || shown || new_session || regrid {
                 self.pending_top = None;
             }
             if new_session {
-                // Selection messages not taken yet name the rows of the terminal shown before.
                 self.out.retain(|t| msgs::split_origin(t).1.is_none());
             }
             self.repaint();
             if new_session {
-                // Another terminal in this canvas: it hears how it is shown.
                 announce = true;
             }
             if scrolled {
@@ -1195,8 +1250,6 @@ impl Surface for Terminal {
         if misfit {
             self.told = None;
         }
-        // Through a viewport the content's columns and what it follows change with every frame: it is aimed again, and
-        // laid out again when the content no longer fits a width it was drawn larger for.
         if let (false, Some(c)) = (refit, self.cam) {
             let span = vp::content_cols(&self.frame).map_or(self.frame.cols, |(a, b)| b - a + 1) as f32;
             if c.grown && span * c.cell.0 > c.x.view + 0.01 {
@@ -1234,72 +1287,130 @@ impl Surface for Terminal {
         Ok(())
     }
 
-    fn size(&mut self, width: f32, height: f32) -> bool {
-        if (width, height) == self.size {
-            return false;
-        }
-        self.size = (width, height);
-        self.relayout();
-        true
-    }
-
-    fn max_fps(&self) -> u32 {
-        // Only a blinking cursor animating: a few frames a second are enough.
-        // Never while typing or while the screen changes (`ACTIVE_MS`).
-        if self.gesture.animating()
-            || self.gesture.zoom().is_some()
-            || self.gesture.view_zoom().is_some()
-            || self.camera_moving()
-            || self.now_ms - self.scrolled_at < INDICATOR_MS * 1.5
-            || self.now_ms - self.hovered_at < 300.0
-            || self.fresh
-            || self.at_edge().is_some()
-            || self.camera_edge().is_some()
-            || self.tap_focus.is_some()
-            || self.now_ms - self.active_at < ACTIVE_MS
-        {
-            0
-        } else {
-            2
-        }
-    }
-
-    fn opaque(&self) -> bool {
-        true
-    }
-
-    fn wants_input(&self) -> bool {
-        true
-    }
-
-    fn wants_pads(&self) -> bool {
-        false
-    }
-
-    fn input(&mut self, event: &InputEvent) {
-        match event {
-            InputEvent::Pointer { kind: PointerKind::Mouse, phase, x, y, at_ms, buttons, shift_key, ctrl_key, alt_key, meta_key, .. } => {
-                // A desktop mouse: selects, clicks, reports to a program that asked for it.
-                self.now_ms = self.now_ms.max(*at_ms);
-                if *phase == PointerPhase::Down {
-                    self.engage(*at_ms, true);
+    /// Handles IME composition, committed text, and deletions from Exact 3 `Input::Edit`.
+    fn handle_edit(&mut self, edit: &Edit) {
+        self.fresh = true;
+        match edit {
+            Edit::Compose { text, marked } => {
+                self.ime_draft.clone_from(text);
+                self.ime_marked = *marked;
+            }
+            Edit::Commit(text) => {
+                self.ime_draft.clear();
+                self.ime_marked = [0, 0];
+                for ch in text.chars() {
+                    if ch == '\n' || ch == '\r' {
+                        self.post(Msg::Key {
+                            code: "Enter".into(),
+                            key: "Enter".into(),
+                            mods: 0,
+                            action: KeyAction::Down,
+                        });
+                        self.post(Msg::Key {
+                            code: "Enter".into(),
+                            key: "Enter".into(),
+                            mods: 0,
+                            action: KeyAction::Up,
+                        });
+                    } else {
+                        let s = ch.to_string();
+                        self.post(Msg::Key {
+                            code: String::new(),
+                            key: s,
+                            mods: 0,
+                            action: KeyAction::Down,
+                        });
+                    }
                 }
-                let held = (*shift_key as u16 * mods::SHIFT)
-                    | (*ctrl_key as u16 * mods::CTRL)
-                    | (*alt_key as u16 * mods::ALT)
-                    | (*meta_key as u16 * mods::SUPER);
-                self.mouse(*phase, *buttons, held, *x, *y, *at_ms);
             }
-            InputEvent::Pointer { id, phase, x, y, at_ms, .. } => {
-                // A finger focuses the terminal (W7a: the screen focused last has the size) only by a tap
-                // ([`Terminal::pointer`]): a drag, a pinch, a long press to read or select is reading.
-                self.now_ms = self.now_ms.max(*at_ms);
-                self.pointer(*id, *phase, *x, *y, *at_ms);
+            Edit::Delete { before, .. } => {
+                self.ime_draft.clear();
+                self.ime_marked = [0, 0];
+                for _ in 0..(*before).min(64) {
+                    self.post(Msg::Key {
+                        code: "Backspace".into(),
+                        key: "Backspace".into(),
+                        mods: 0,
+                        action: KeyAction::Down,
+                    });
+                    self.post(Msg::Key {
+                        code: "Backspace".into(),
+                        key: "Backspace".into(),
+                        mods: 0,
+                        action: KeyAction::Up,
+                    });
+                }
             }
-            InputEvent::Wheel { dx, dy, x, y, ctrl_key, .. } => {
-                // Scrolling is strictly local reading: never send VIEW/focus to the core.
-                // A sideways wheel (a trackpad's, Shift+wheel) moves a viewport across.
-                if let (Some(c), true) = (self.cam, *dx != 0.0 && !*ctrl_key) {
+        }
+    }
+
+    /// Handles an Exact 3 `Input::Key`, combining `key.modifiers` and `key.text()`.
+    fn handle_key(&mut self, key: Key<'_>) {
+        // Sync modifier state from Exact 3's authoritative `key.modifiers`, then also
+        // apply physical modifier key transitions so tests that only set `code` still work.
+        let m = modifiers_bits(key.modifiers);
+        if m != 0 {
+            self.held |= m;
+        }
+        // When the host reports a layout-translated character via `key.text()`, forward it
+        // cleanly without Alt/Ctrl/Meta bits (matching AltGr / macOS Option composition).
+        if let Some(text) = key.text() {
+            let bit = match key.code {
+                "ShiftLeft" | "ShiftRight" => mods::SHIFT,
+                "ControlLeft" | "ControlRight" => mods::CTRL,
+                "AltLeft" | "AltRight" => mods::ALT,
+                "MetaLeft" | "MetaRight" => mods::SUPER,
+                _ => 0,
+            };
+            self.fresh = true;
+            let action = if key.repeat { KeyAction::Repeat } else { KeyAction::Down };
+            let shift = if key.modifiers.shift { mods::SHIFT } else { self.held & mods::SHIFT };
+            let _ = bit;
+            self.post(Msg::Key {
+                code: key.code.into(),
+                key: text.into(),
+                mods: shift,
+                action,
+            });
+            return;
+        }
+        self.key(key.code, key.key, key.down, key.repeat);
+    }
+
+    /// Handles an Exact 3 `Input` event (used by `Surface::input` and tests).
+    pub fn handle_input(&mut self, input: Input<'_>) {
+        match input {
+            Input::Pointer(p) => {
+                let at_ms = self.now_ms;
+                match p.kind {
+                    PointerKind::Mouse | PointerKind::Pen => {
+                        let mask = button_mask(p.button);
+                        match p.phase {
+                            SurfacePhase::Down => {
+                                self.mouse_buttons |= mask;
+                                self.engage(at_ms, true);
+                            }
+                            SurfacePhase::Up | SurfacePhase::Cancel => {
+                                self.mouse_buttons &= !mask;
+                            }
+                            SurfacePhase::Hover | SurfacePhase::Leave => {
+                                self.mouse_buttons = 0;
+                            }
+                            SurfacePhase::Move => {}
+                        }
+                        let held = modifiers_bits(p.modifiers);
+                        self.mouse(p.phase, self.mouse_buttons, held, p.at[0], p.at[1], at_ms);
+                    }
+                    PointerKind::Touch | PointerKind::Unknown => {
+                        self.pointer(u32::from(p.contact), p.phase, p.at[0], p.at[1], at_ms);
+                    }
+                }
+            }
+            Input::Wheel(w) => {
+                let dx = w.delta[0];
+                let dy = w.delta[1];
+                let ctrl_key = w.modifiers.control;
+                if let (Some(c), true) = (self.cam, dx != 0.0 && !ctrl_key) {
                     let to = (c.x.clamp(self.cam_at.0 + dx * self.scroll_speed), self.cam_at.1);
                     self.cam_at = to;
                     self.cam_goal = to;
@@ -1307,16 +1418,13 @@ impl Surface for Terminal {
                     self.place_camera();
                     self.fresh = true;
                 }
-                if *ctrl_key {
-                    // A trackpad pinch (or Ctrl+wheel): the font.
+                if ctrl_key {
                     self.post(Msg::Font(clamp_font(self.font * (1.0 - dy / 200.0))));
                 } else if let Some(layout) = self.layout {
-                    // A wheel step is a line, a macOS trackpad many small pixel
-                    // deltas: the recognizer keeps the part row for the next one.
-                    let rows = self.gesture.wheel(*dy * self.scroll_speed, layout.cell_h);
+                    let rows = self.gesture.wheel(dy * self.scroll_speed, layout.cell_h);
                     if rows != 0 {
                         if self.frame.mode(regina_frame::frame::modes::MOUSE) && self.frame.mode(regina_frame::frame::modes::ALT_SCREEN) {
-                            let (col, row) = layout.cell_at(*x, *y, 0.0);
+                            let (col, row) = layout.cell_at(w.at[0], w.at[1], 0.0);
                             self.post(Msg::Wheel { col, row, up: rows < 0, count: rows.unsigned_abs() as u16 });
                         } else {
                             self.post(Msg::Scroll(rows));
@@ -1324,16 +1432,48 @@ impl Surface for Terminal {
                     }
                 }
             }
-            InputEvent::Key { code, key, down, repeat, .. } => self.key(code, key, *down, *repeat),
-            InputEvent::Blur { .. } => {
-                self.held = 0;
-                for m in self.gesture.reset() {
-                    self.post(m);
+            Input::Pinch(pinch) => {
+                if pinch.scale.is_finite() && pinch.scale > 0.0 && (pinch.scale - 1.0).abs() > 1e-4 {
+                    if self.cam.is_some() {
+                        let base = if self.view_font > 0.0 { self.view_font } else { self.readable_font() };
+                        self.post(Msg::ViewFont(clamp_font(base * pinch.scale)));
+                    } else {
+                        self.post(Msg::Font(clamp_font(self.font * pinch.scale)));
+                    }
                 }
-                self.drag = None;
             }
-            InputEvent::Message { text, .. } => {
-                // The view's commands: `font <pt>` (Settings), `bottom`, `clear-selection`.
+            Input::Key(key) => self.handle_key(key),
+            Input::Edit(edit) => self.handle_edit(edit),
+            Input::Focus(on) => {
+                let was = self.window_focus;
+                self.window_focus = on;
+                if !on {
+                    self.held = 0;
+                    self.mouse_buttons = 0;
+                    self.ime_draft.clear();
+                    self.ime_marked = [0, 0];
+                    for m in self.gesture.reset() {
+                        self.post(m);
+                    }
+                    self.drag = None;
+                } else if !was && self.blinking() {
+                    self.repaint();
+                }
+                self.post_view(false);
+            }
+            Input::Visibility(shown) => {
+                let was = self.shown;
+                self.shown = shown;
+                if !shown {
+                    self.held = 0;
+                    self.mouse_buttons = 0;
+                    self.drag = None;
+                } else if !was && self.blinking() {
+                    self.repaint();
+                }
+                self.post_view(false);
+            }
+            Input::Message(text) => {
                 let mut parts = text.split(' ');
                 match (parts.next(), parts.next()) {
                     (Some("font"), Some(v)) => {
@@ -1354,225 +1494,451 @@ impl Surface for Terminal {
         }
     }
 
-    fn input_changed(&self) -> bool {
+    /// Tells Exact 3's host where the IME text cursor sits in canvas points.
+    fn update_text_cursor(&self) {
+        let (Some(waker), Some(layout), Some(cursor)) = (&self.waker, self.layout, self.frame.cursor) else {
+            return;
+        };
+        let x = (layout.origin.0 + f32::from(cursor.col) * layout.cell_w).clamp(0.0, self.size.0.max(1.0));
+        let y = (layout.origin.1 + f32::from(cursor.row) * layout.cell_h).clamp(0.0, self.size.1.max(1.0));
+        waker.set_text_cursor([x, y], layout.cell_h.max(1.0));
+    }
+
+    /// Builds screen-reader rows for TalkBack / VoiceOver when `view.read` is true.
+    fn describe_rows(&self) -> Option<Rows> {
+        let layout = self.layout?;
+        let frame = self.drawn();
+        let cols = frame.cols as usize;
+        let rows = frame.rows as usize;
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        let mut text = String::new();
+        let mut cursor_byte = None;
+        let cursor = frame.cursor;
+        for r in 0..rows {
+            if r > 0 {
+                text.push('\n');
+            }
+            let row_start = text.len();
+            let mut last_non_space = row_start;
+            for c in 0..cols {
+                if cursor.is_some_and(|cur| cur.row as usize == r && cur.col as usize == c) {
+                    cursor_byte = Some(text.len());
+                }
+                let cell = &frame.cells[r * cols + c];
+                if cell.text.is_empty() {
+                    text.push(' ');
+                } else {
+                    text.push_str(&cell.text);
+                    if !cell.text.trim().is_empty() {
+                        last_non_space = text.len();
+                    }
+                }
+            }
+            if cursor.is_some_and(|cur| cur.row as usize == r && cur.col as usize >= cols) {
+                cursor_byte = Some(text.len());
+            }
+            // Keep trailing spaces only up to the cursor when the cursor is on this row.
+            let keep = cursor_byte
+                .filter(|&b| b >= row_start)
+                .map_or(last_non_space, |b| last_non_space.max(b));
+            text.truncate(keep);
+        }
+        Some(Rows {
+            text,
+            top: layout.origin.1,
+            height: layout.cell_h,
+            selected: cursor_byte.map(|at| at..at),
+        })
+    }
+
+    fn flush_cx(&mut self, cx: &mut Cx) {
+        if let Some(json) = self.published.take() {
+            let _ = cx.publish(json);
+        }
+        while let Some(msg) = self.out.pop_front() {
+            if cx.send(msg.clone()).is_err() {
+                self.out.push_front(msg);
+                break;
+            }
+        }
+    }
+
+    fn flush_waker(&mut self) {
+        let Some(waker) = &self.waker else { return };
+        while let Some(msg) = self.out.pop_front() {
+            if waker.send(msg.clone()).is_err() {
+                self.out.push_front(msg);
+                break;
+            }
+        }
+    }
+
+    /// Whether the surface should run unpaced (`0`) vs idle cursor cadence (`2` fps).
+    pub fn max_fps(&self) -> u32 {
+        if self.gesture.animating()
+            || self.gesture.zoom().is_some()
+            || self.gesture.view_zoom().is_some()
+            || self.camera_moving()
+            || self.now_ms - self.scrolled_at < INDICATOR_MS * 1.5
+            || self.now_ms - self.hovered_at < 300.0
+            || self.fresh
+            || self.at_edge().is_some()
+            || self.camera_edge().is_some()
+            || self.tap_focus.is_some()
+            || self.now_ms - self.active_at < ACTIVE_MS
+        {
+            0
+        } else {
+            2
+        }
+    }
+
+    /// Resizes the logical canvas size in points (helper for unit tests).
+    pub fn size(&mut self, width: f32, height: f32) -> bool {
+        if (width, height) == self.size {
+            return false;
+        }
+        self.size = (width, height);
+        self.relayout();
         true
     }
 
-    fn messages(&mut self) -> Vec<String> {
+    /// Drains queued outbound messages (helper for unit tests without a `Stage`).
+    pub fn messages(&mut self) -> Vec<String> {
         self.out.drain(..).collect()
     }
 
-    fn published(&mut self) -> Option<String> {
+    /// Takes the latest published JSON record (helper for unit tests).
+    pub fn published(&mut self) -> Option<String> {
         self.published.take()
     }
+}
 
-    fn take_error(&mut self) -> Option<SurfaceError> {
-        self.error.take()
+impl Surface for Terminal {
+    const ARGS: &'static [Arg] = TERMINAL_ARGS;
+    const PIPELINES: &'static [Pipeline] = &TERMINAL_PIPELINES;
+
+    fn new(cx: &mut Cx) -> Result<Self, Refusal> {
+        perf::mark("gpu.surface", String::new);
+        let mut t = Self::default();
+        t.waker = Some(cx.waker());
+        Ok(t)
     }
 
-    fn render(
-        &mut self,
-        frame: &GpuFrame,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-    ) -> bool {
-        self.now_ms = frame.now_ms;
-        if std::mem::take(&mut self.fresh) {
-            self.active_at = frame.now_ms;
+    fn device(&mut self, gpu: &mut SurfaceGpu<'_>) -> Result<(), Refusal> {
+        self.gpu = Some(GpuState::new(gpu)?);
+        self.background = Some(Background::new(gpu));
+        Ok(())
+    }
+
+    fn args(&mut self, args: &Args, cx: &mut Cx) -> Result<(), Refusal> {
+        self.apply_args(args)?;
+        self.flush_cx(cx);
+        Ok(())
+    }
+
+    fn input(&mut self, input: Input<'_>, cx: &mut Cx) {
+        if matches!(input, Input::Pointer(p) if p.phase == SurfacePhase::Down) && self.resting {
+            self.resync_on_draw = true;
+            self.resting = false;
         }
-        if frame.scale != self.scale || (frame.width, frame.height) != self.size {
-            self.scale = frame.scale;
-            self.size = (frame.width, frame.height);
+        self.handle_input(input);
+        self.flush_cx(cx);
+    }
+
+    fn draw(&mut self, view: &SurfaceView, gpu: &mut SurfaceGpu<'_>) -> Result<Next, Refusal> {
+        let raw_ms = view.time.as_secs_f64() * 1000.0;
+        if std::mem::take(&mut self.resync_on_draw) {
+            self.clock_shift_ms = raw_ms - self.now_ms;
+        }
+        let now_ms = raw_ms - self.clock_shift_ms;
+        self.now_ms = now_ms;
+        if std::mem::take(&mut self.fresh) {
+            self.active_at = now_ms;
+        }
+        let scale = view.scale.max(0.1);
+        let width_pt = view.size[0] as f32 / scale;
+        let height_pt = view.size[1] as f32 / scale;
+        if (scale - self.scale).abs() > 1e-4 || (width_pt - self.size.0).abs() > 1e-3 || (height_pt - self.size.1).abs() > 1e-3 {
+            self.scale = scale;
+            self.size = (width_pt, height_pt);
             self.relayout();
         }
-        // The gesture clock: long presses and flings. Skip cloning the whole Frame when idle.
         if self.gesture.animating() {
             let frame_now = self.frame.clone();
             let link = |c: u16, r: u16| frame_now.link_at(c, r).map(|l| l.uri.clone());
             let blank = |c: u16, r: u16| frame_now.cell(c, r).is_none_or(|cell| cell.text.trim().is_empty());
-            if let Some(view) = self.gesture_view(&link, &blank) {
-                for m in self.gesture.tick(&view, frame.now_ms) {
+            if let Some(gview) = self.gesture_view(&link, &blank) {
+                for m in self.gesture.tick(&gview, now_ms) {
                     self.post(m);
                 }
             }
         }
-        // A fling over the viewport moves it.
         self.take_camera((self.size.0 / 2.0, self.size.1 / 2.0));
-        self.tap_focus_due(frame.now_ms);
-        let easing = self.ease_camera(frame.now_ms);
-        self.edge_scroll(frame.now_ms);
-        if self.local.as_ref().is_some_and(|l| !l.placing && frame.now_ms - l.done_at > LOCAL_SELECTION_MS) {
+        self.tap_focus_due(now_ms);
+        let easing = self.ease_camera(now_ms);
+        self.edge_scroll(now_ms);
+        if self.local.as_ref().is_some_and(|l| !l.placing && now_ms - l.done_at > LOCAL_SELECTION_MS) {
             self.local = None;
             self.repaint();
         }
-        let (Some(renderer), Some(layout)) = (self.renderer.as_mut(), self.layout) else { return false };
-        // The atlas is one texture: never larger than this device takes.
-        renderer.glyphs.set_max_atlas(device.limits().max_texture_dimension_2d);
-        let (w, h) = frame.pixels();
+        self.update_text_cursor();
+        if view.read {
+            if let Some(rows) = self.describe_rows() {
+                gpu.describe(rows);
+            }
+        }
+        self.flush_waker();
+
+        let (Some(renderer), Some(layout)) = (self.renderer.as_mut(), self.layout) else {
+            return Ok(Next::Rest);
+        };
+        renderer.glyphs.set_max_atlas(4096);
+        let (w, h) = (view.size[0].max(1), view.size[1].max(1));
         let origin = ((layout.origin.0 * self.scale).round() as i32, (layout.origin.1 * self.scale).round() as i32);
-        let since_scroll = frame.now_ms - self.scrolled_at;
+        let since_scroll = now_ms - self.scrolled_at;
         let indicator = if since_scroll < INDICATOR_MS { 1.0 } else { (1.0 - (since_scroll - INDICATOR_MS) / 400.0).max(0.0) as f32 };
         let hover_link = self.hover.and_then(|(c, r)| self.frame.cell(c, r)).map_or(0, |cell| cell.link);
-        let view = View {
+        let rview = View {
             hover_link,
             scrollbar: self.scrollbar,
             width: w,
             height: h,
             origin,
             shift: (self.gesture.shift() * self.scale).round() as i32,
-            now_ms: frame.now_ms,
+            now_ms,
             focused: self.focused,
             indicator,
             scale: self.scale,
         };
         let t_build = std::time::Instant::now();
-        let quads = renderer.build(self.drawn.as_ref().unwrap_or(&self.frame), &view);
+        let quads = renderer.build(self.drawn.as_ref().unwrap_or(&self.frame), &rview);
         let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
-        let bytes = instances(quads);
-        let count = quads.len() as u32;
+        let total_quads = quads.len() as u32;
 
         let t_gpu = std::time::Instant::now();
-        let mut pipelines = 0;
-        let gpu = match self.gpu.take() {
-            Some(g) if g.format == format => g,
-            _ => {
-                pipelines += 1;
-                build(device, format, (renderer.glyphs.atlas.width, renderer.glyphs.atlas.height))
-            }
-        };
-        let mut gpu = gpu;
-        // The atlas: a new texture when it grew, the rows written since otherwise.
-        let atlas = &mut renderer.glyphs.atlas;
-        if gpu.atlas_size != (atlas.width, atlas.height) {
-            pipelines += 1;
-            gpu = build(device, format, (atlas.width, atlas.height));
-            atlas.dirty = Some((0, atlas.height));
-        }
-        if gpu.atlas_generation != Some(atlas.generation) {
-            atlas.dirty = Some((0, atlas.height));
-            gpu.atlas_generation = Some(atlas.generation);
-        }
-        let uploaded = atlas.dirty;
-        if let Some((y0, y1)) = atlas.dirty.take() {
-            let start = (y0 * atlas.width * 4) as usize;
-            let end = (y1 * atlas.width * 4) as usize;
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &gpu.atlas,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d { x: 0, y: y0, z: 0 },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &atlas.pixels[start..end],
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(atlas.width * 4), rows_per_image: Some(y1 - y0) },
-                wgpu::Extent3d { width: atlas.width, height: y1 - y0, depth_or_array_layers: 1 },
-            );
-        }
-        if bytes.len() as u64 > gpu.capacity {
-            let capacity = (bytes.len() as u64).next_power_of_two().max(INSTANCE_SIZE * 1024);
-            gpu.vertices = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("terminal quads"),
-                size: capacity,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            gpu.capacity = capacity;
-        }
-        if !bytes.is_empty() {
-            queue.write_buffer(&gpu.vertices, 0, &bytes);
-        }
-        let srgb = if format.is_srgb() { 1.0f32 } else { 0.0 };
-        let uniform: Vec<u8> = [w as f32, h as f32, atlas.width as f32, atlas.height as f32, srgb, 0.0, 0.0, 0.0]
-            .iter()
-            .flat_map(|f| f.to_le_bytes())
-            .collect();
-        queue.write_buffer(&gpu.uniform, 0, &uniform);
-        // The background image: read once per file (the data crate's RGBA copy), kept on the GPU, placed each frame.
-        let background = if self.bg_path.is_empty() || self.bg_opacity <= 0.0 {
-            // No picture (Remove, or a theme switch to one without): the last one's texture is let go, not kept for
-            // the canvas's life.
+        let format = gpu.format();
+        let srgb = if is_srgb_format(format) { 1.0f32 } else { 0.0 };
+
+        // Background image setup (pipeline 1).
+        let bg_bind = if self.bg_path.is_empty() || self.bg_opacity <= 0.0 {
             if let Some(b) = self.background.as_mut() {
-                b.unload();
+                b.unload(gpu);
             }
             None
         } else {
-            let bgr = match self.background.take() {
-                Some(b) if b.format == format => b,
-                _ => Background::new(device, format),
-            };
-            let mut bgr = bgr;
-            bgr.load(device, queue, &self.bg_path);
-            let placed = bgr.place(queue, (w as f32, h as f32), self.bg_opacity, self.bg_fit);
-            self.background = Some(bgr);
-            placed.then_some(())
-        };
-        {
-            let bg = self.frame.bg;
-            let lin = |c: u8| {
-                let c = c as f64 / 255.0;
-                if srgb > 0.5 { if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) } } else { c }
-            };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("terminal"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: lin(bg.r), g: lin(bg.g), b: lin(bg.b), a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            // The picture first, over the theme's background: the cells' own backgrounds and the text over it.
-            if let (Some(()), Some(b)) = (background, self.background.as_ref()) {
-                b.draw(&mut pass);
+            let bgr = self.background.get_or_insert_with(|| Background::new(gpu));
+            bgr.load(gpu, format, &self.bg_path)?;
+            if bgr.place(gpu, (w as f32, h as f32), self.bg_opacity, self.bg_fit)? {
+                bgr.bind_group()
+            } else {
+                None
             }
-            let cells = cell_instances(count, background.is_some());
-            if !cells.is_empty() {
-                pass.set_pipeline(&gpu.pipeline);
-                pass.set_bind_group(0, &gpu.bind, &[]);
-                pass.set_vertex_buffer(0, gpu.vertices.slice(..bytes.len() as u64));
-                pass.draw(0..4, cells);
+        };
+        let has_picture = bg_bind.is_some();
+        let cell_range = cell_instances(total_quads, has_picture);
+        let draw_quads = &quads[cell_range.start as usize..cell_range.end as usize];
+        let bytes = instances(draw_quads);
+        let draw_count = draw_quads.len() as u32;
+
+        // Terminal atlas + uniforms + vertex buffer (pipeline 0).
+        let mut state = match self.gpu.take() {
+            Some(s) => s,
+            None => GpuState::new(gpu)?,
+        };
+        let atlas = &mut renderer.glyphs.atlas;
+        let (aw, ah) = (atlas.width.max(1), atlas.height.max(1));
+        let mut recreated = false;
+        let needs_atlas = state.atlas.as_ref().is_none_or(|(_, _, _, sz)| *sz != (aw, ah));
+        if needs_atlas {
+            state.recreate_atlas(gpu, (aw, ah))?;
+            atlas.dirty = Some((0, ah));
+            recreated = true;
+        }
+        if state.atlas_generation != Some(atlas.generation) {
+            atlas.dirty = Some((0, ah));
+            state.atlas_generation = Some(atlas.generation);
+        }
+        let uploaded = atlas.dirty;
+        if let (Some((tex, _, _, _)), Some((y0, y1))) = (state.atlas, atlas.dirty.take()) {
+            let y1 = y1.min(ah);
+            if y1 > y0 {
+                let start = (y0 * aw * 4) as usize;
+                let end = (y1 * aw * 4) as usize;
+                if end <= atlas.pixels.len() {
+                    write_texture(gpu, tex, Rect { x: 0, y: y0, width: aw, height: y1 - y0 }, &atlas.pixels[start..end], aw * 4)?;
+                }
             }
         }
-        self.gpu = Some(gpu);
+        if bytes.len() as u64 > state.vertices.size {
+            let old = state.vertices.handle;
+            gpu.frame().commands.push(Command::Destroy(Kind::Buffer, Handle::new(old.index, old.generation)));
+            let capacity = (bytes.len() as u64).next_power_of_two().max(INSTANCE_SIZE * 1024);
+            state.vertices = gpu.vertex_buffer(capacity)?;
+        }
+        if !bytes.is_empty() {
+            gpu.write(state.vertices, 0, &bytes)?;
+        }
+        let uniform: Vec<u8> = [w as f32, h as f32, aw as f32, ah as f32, srgb, 0.0, 0.0, 0.0]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        gpu.write(state.uniform, 0, &uniform)?;
+
+        let term_bind = state.atlas.map(|(_, _, bind, _)| bind);
+        let term_vertices = state.vertices;
+        let bg = self.frame.bg;
+        let lin = |c: u8| -> f32 {
+            let c = f32::from(c) / 255.0;
+            if srgb > 0.5 {
+                if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            } else {
+                c
+            }
+        };
+        let clear = [lin(bg.r), lin(bg.g), lin(bg.b), 1.0];
+        gpu.pass(clear, |pass| {
+            if let Some(bg_group) = bg_bind {
+                pass.pipeline(1);
+                pass.bind(bg_group);
+                pass.draw(4, 1);
+            }
+            if draw_count > 0 {
+                if let Some(group) = term_bind {
+                    pass.pipeline(0);
+                    pass.bind(group);
+                    pass.vertices(term_vertices);
+                    pass.draw(4, draw_count);
+                }
+            }
+        })?;
+        self.gpu = Some(state);
+
         if perf::on() {
             let shown = self.frame.cells.iter().filter(|c| !c.text.trim().is_empty()).count();
             let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
-            let (aw, ah) = (atlas.width, atlas.height);
             perf::mark("gpu.render", || {
                 format!(
-                    "{}x{} shown={shown} quads={count} build={build_ms:.2}ms gpu={gpu_ms:.2}ms pipelines={pipelines} atlas={}x{} upload={uploaded:?}",
-                    self.frame.cols, self.frame.rows, aw, ah
+                    "{}x{} shown={shown} quads={total_quads} build={build_ms:.2}ms gpu={gpu_ms:.2}ms recreated={recreated} atlas={aw}x{ah} upload={uploaded:?}",
+                    self.frame.cols, self.frame.rows
                 )
             });
         }
-        // Keep drawing while something moves: a fling, a pinch, the indicator
-        // fading, a blinking cursor or text (paced by `max_fps`).
-        let blinking = self.blinking();
-        self.gesture.animating()
+
+        let active_anim = self.gesture.animating()
             || self.gesture.zoom().is_some()
             || self.gesture.view_zoom().is_some()
             || easing
+            || self.touches > 0
             || self.tap_focus.is_some()
+            || (now_ms - self.active_at) < ACTIVE_MS
             || since_scroll < INDICATOR_MS + 400.0
-            || blinking
             || self.at_edge().is_some()
             || self.camera_edge().is_some()
-            || !self.out.is_empty()
+            || !self.out.is_empty();
+        if active_anim {
+            self.resting = false;
+            Ok(Next::Frame)
+        } else if self.blinking() {
+            self.resting = true;
+            Ok(Next::At(view.time + Duration::from_millis(500)))
+        } else {
+            self.resting = true;
+            Ok(Next::Rest)
+        }
     }
 }
 
-/// The quads drawn over the picture: all of them, or, with a picture, all but the first. The scene's first quad
-/// paints the whole canvas in the terminal's background, opaque (regina-render's `scene::build`): drawn over the
-/// picture it hid it entirely. The pass's clear is that same colour, so without the quad nothing else changes.
+/// The quads drawn over the picture: all of them, or, with a picture, all but the first.
 fn cell_instances(count: u32, picture: bool) -> std::ops::Range<u32> {
     (if picture { 1.min(count) } else { 0 })..count
+}
+
+fn write_texture(gpu: &mut SurfaceGpu<'_>, texture: Handle<Texture>, region: Rect, pixels: &[u8], pitch: u32) -> Result<(), Refusal> {
+    let frame = gpu.frame();
+    let offset: u32 = frame
+        .bytes
+        .len()
+        .try_into()
+        .map_err(|_| Refusal("Write less than 4 GiB in one frame.".into()))?;
+    let length: u32 = pixels
+        .len()
+        .try_into()
+        .map_err(|_| Refusal("Write less than 4 GiB in one frame.".into()))?;
+    frame.bytes.extend_from_slice(pixels);
+    frame.commands.push(Command::WriteTexture(
+        texture,
+        region,
+        ByteRange { offset, length },
+        pitch,
+        0,
+    ));
+    Ok(())
+}
+
+impl GpuState {
+    fn new(gpu: &mut SurfaceGpu<'_>) -> Result<Self, Refusal> {
+        let uniform = gpu.handle();
+        gpu.frame().commands.push(Command::CreateBuffer(
+            uniform,
+            BufferDesc {
+                size: 32,
+                usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            },
+        ));
+        let vertices = gpu.vertex_buffer(INSTANCE_SIZE * 4096)?;
+        Ok(Self {
+            uniform,
+            atlas: None,
+            atlas_generation: None,
+            vertices,
+        })
+    }
+
+    fn recreate_atlas(&mut self, gpu: &mut SurfaceGpu<'_>, (w, h): (u32, u32)) -> Result<(), Refusal> {
+        if let Some((tex, view, bind, _)) = self.atlas.take() {
+            gpu.frame().commands.extend([
+                Command::Destroy(Kind::BindGroup, Handle::new(bind.index, bind.generation)),
+                Command::Destroy(Kind::TextureView, Handle::new(view.index, view.generation)),
+                Command::Destroy(Kind::Texture, Handle::new(tex.index, tex.generation)),
+            ]);
+        }
+        let layout = gpu.layout(0)?;
+        let tex: Handle<Texture> = gpu.handle();
+        let view: Handle<TextureView> = gpu.handle();
+        let bind: Handle<BindGroup> = gpu.handle();
+        gpu.frame().commands.extend([
+            Command::CreateTexture(
+                tex,
+                TextureDesc {
+                    size: Size { width: w, height: h },
+                    format: Format::Rgba8Unorm,
+                    usage: TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+                    samples: SampleCount::One,
+                    layers: 0,
+                },
+            ),
+            Command::CreateTextureView(view, tex),
+            Command::CreateBindGroup(
+                bind,
+                layout,
+                vec![
+                    Binding {
+                        binding: 0,
+                        resource: BindingResource::Buffer(self.uniform, 0, 32),
+                    },
+                    Binding {
+                        binding: 1,
+                        resource: BindingResource::Texture(view),
+                    },
+                ],
+            ),
+        ]);
+        self.atlas = Some((tex, view, bind, (w, h)));
+        Ok(())
+    }
 }
 
 /// How a background image fills the canvas.
@@ -1586,26 +1952,8 @@ enum Fit {
     Stretch,
 }
 
-/// The background image's shader: one quad, the picture sampled at the opacity asked for, premultiplied.
-pub const BACKGROUND_SHADER: &str = r#"
-struct B { rect: vec4<f32>, uv: vec4<f32>, a: vec4<f32> }
-@group(0) @binding(0) var<uniform> b: B;
-@group(0) @binding(1) var tex: texture_2d<f32>;
-@group(0) @binding(2) var samp: sampler;
-struct O { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
-@vertex fn vs(@builtin(vertex_index) i: u32) -> O {
-  let c = vec2<f32>(f32(i & 1u), f32((i >> 1u) & 1u));
-  var o: O;
-  o.pos = vec4<f32>(mix(b.rect.x, b.rect.z, c.x), mix(b.rect.y, b.rect.w, c.y), 0.0, 1.0);
-  o.uv = vec2<f32>(mix(b.uv.x, b.uv.z, c.x), mix(b.uv.y, b.uv.w, c.y));
-  return o;
-}
-@fragment fn fs(i: O) -> @location(0) vec4<f32> {
-  let t = textureSample(tex, samp, i.uv);
-  let a = t.a * b.a.x;
-  return vec4<f32>(t.rgb * a, a);
-}
-"#;
+/// The background image's shader source (for WGSL validation tests).
+pub const BACKGROUND_SHADER: &str = include_str!("background.wgsl");
 
 /// Where the picture goes on a `w` x `h` canvas, in clip space (left, top, right, bottom).
 fn placement(w: f32, h: f32, iw: f32, ih: f32, fit: Fit) -> [f32; 4] {
@@ -1639,258 +1987,150 @@ fn read_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
     (w > 0 && h > 0 && data.len() == 12 + len).then(|| (w, h, data[12..].to_vec()))
 }
 
-/// The background image on the GPU: its pipeline, and the texture of the file last read.
+/// The background image on the GPU: its sampler, uniform buffer, and the texture of the file last read.
 struct Background {
-    format: wgpu::TextureFormat,
-    pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    uniform: wgpu::Buffer,
-    /// The file read (also when it could not be: it is not read again every frame), and its bind group and size.
+    sampler: Handle<Sampler>,
+    uniform: Handle<Buffer>,
     loaded: String,
-    texture: Option<(wgpu::BindGroup, f32, f32)>,
+    texture: Option<(Handle<Texture>, Handle<TextureView>, Handle<BindGroup>, f32, f32)>,
 }
 
 impl Background {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Background {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("terminal background"), source: wgpu::ShaderSource::Wgsl(BACKGROUND_SHADER.into()) });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("terminal background"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
+    fn new(gpu: &mut SurfaceGpu<'_>) -> Self {
+        let sampler = gpu.handle();
+        let uniform = gpu.handle();
+        gpu.frame().commands.extend([
+            Command::CreateSampler(
+                sampler,
+                SamplerDesc {
+                    address: AddressMode::ClampToEdge,
+                    mag: Filter::Linear,
+                    min: Filter::Linear,
+                    mipmap: Filter::Nearest,
+                    compare: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                    count: None,
+            ),
+            Command::CreateBuffer(
+                uniform,
+                BufferDesc {
+                    size: 48,
+                    usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
                 },
-                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("terminal background"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("terminal background"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("terminal background"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("terminal background"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Background { format, pipeline, layout, sampler, uniform, loaded: String::new(), texture: None }
+            ),
+        ]);
+        Self {
+            sampler,
+            uniform,
+            loaded: String::new(),
+            texture: None,
+        }
     }
 
-    /// Lets the texture go (the pipeline is kept): the next picture is read again.
-    fn unload(&mut self) {
+    fn bind_group(&self) -> Option<Handle<BindGroup>> {
+        self.texture.map(|(_, _, bind, _, _)| bind)
+    }
+
+    fn unload(&mut self, gpu: &mut SurfaceGpu<'_>) {
         self.loaded.clear();
-        self.texture = None;
+        if let Some((tex, view, bind, _, _)) = self.texture.take() {
+            gpu.frame().commands.extend([
+                Command::Destroy(Kind::BindGroup, Handle::new(bind.index, bind.generation)),
+                Command::Destroy(Kind::TextureView, Handle::new(view.index, view.generation)),
+                Command::Destroy(Kind::Texture, Handle::new(tex.index, tex.generation)),
+            ]);
+        }
     }
 
-    /// Reads `path` into a texture when it is not the file read last.
-    fn load(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &str) {
+    fn load(&mut self, gpu: &mut SurfaceGpu<'_>, format: Format, path: &str) -> Result<(), Refusal> {
         if self.loaded == path {
-            return;
+            return Ok(());
         }
+        self.unload(gpu);
         self.loaded = path.to_string();
-        self.texture = None;
-        let Some((w, h, pixels)) = read_rgba(path) else { return };
-        let max = device.limits().max_texture_dimension_2d;
-        if w > max || h > max {
-            return;
+        let Some((w, h, pixels)) = read_rgba(path) else {
+            return Ok(());
+        };
+        if w > 4096 || h > 4096 {
+            return Ok(());
         }
-        // The copy holds sRGB values: an sRGB target samples them as linear light, as the text's colours are.
-        let tex_format = if self.format.is_srgb() { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
-        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("terminal background"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: tex_format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            &pixels,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
-            size,
-        );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terminal background"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        });
-        self.texture = Some((bind, w as f32, h as f32));
+        let tex_format = if is_srgb_format(format) { Format::Rgba8UnormSrgb } else { Format::Rgba8Unorm };
+        let layout = gpu.layout(1)?;
+        let tex: Handle<Texture> = gpu.handle();
+        let view: Handle<TextureView> = gpu.handle();
+        let bind: Handle<BindGroup> = gpu.handle();
+        gpu.frame().commands.extend([
+            Command::CreateTexture(
+                tex,
+                TextureDesc {
+                    size: Size { width: w, height: h },
+                    format: tex_format,
+                    usage: TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+                    samples: SampleCount::One,
+                    layers: 0,
+                },
+            ),
+            Command::CreateTextureView(view, tex),
+            Command::CreateBindGroup(
+                bind,
+                layout,
+                vec![
+                    Binding {
+                        binding: 0,
+                        resource: BindingResource::Buffer(self.uniform, 0, 48),
+                    },
+                    Binding {
+                        binding: 1,
+                        resource: BindingResource::Texture(view),
+                    },
+                    Binding {
+                        binding: 2,
+                        resource: BindingResource::Sampler(self.sampler),
+                    },
+                ],
+            ),
+        ]);
+        write_texture(gpu, tex, Rect { x: 0, y: 0, width: w, height: h }, &pixels, w * 4)?;
+        self.texture = Some((tex, view, bind, w as f32, h as f32));
+        Ok(())
     }
 
-    /// Writes where the picture goes and how opaque it is; false when there is no picture to draw.
-    fn place(&self, queue: &wgpu::Queue, (w, h): (f32, f32), opacity: f32, fit: Fit) -> bool {
-        let Some((_, iw, ih)) = &self.texture else { return false };
+    fn place(&self, gpu: &mut SurfaceGpu<'_>, (w, h): (f32, f32), opacity: f32, fit: Fit) -> Result<bool, Refusal> {
+        let Some((_, _, _, iw, ih)) = self.texture else {
+            return Ok(false);
+        };
         if w <= 0.0 || h <= 0.0 {
-            return false;
+            return Ok(false);
         }
-        let rect = placement(w, h, *iw, *ih, fit);
-        let data: Vec<u8> = rect.iter().chain(&[0.0, 0.0, 1.0, 1.0]).chain(&[opacity, 0.0, 0.0, 0.0]).flat_map(|f| f.to_le_bytes()).collect();
-        queue.write_buffer(&self.uniform, 0, &data);
-        true
-    }
-
-    fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if let Some((bind, _, _)) = &self.texture {
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, bind, &[]);
-            pass.draw(0..4, 0..1);
-        }
+        let rect = placement(w, h, iw, ih, fit);
+        let data: Vec<u8> = rect
+            .iter()
+            .chain(&[0.0, 0.0, 1.0, 1.0])
+            .chain(&[opacity, 0.0, 0.0, 0.0])
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        gpu.write(self.uniform, 0, &data)?;
+        Ok(true)
     }
 }
 
-fn build(device: &wgpu::Device, format: wgpu::TextureFormat, atlas_size: (u32, u32)) -> Gpu {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("terminal"),
-        source: wgpu::ShaderSource::Wgsl(regina_render::raster::SHADER.into()),
-    });
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("terminal"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ],
-    });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("terminal"),
-        bind_group_layouts: &[Some(&layout)],
-        immediate_size: 0,
-    });
-    let attributes = [
-        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 0, shader_location: 0 },
-        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16, shader_location: 1 },
-        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 32, shader_location: 2 },
-        wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 48, shader_location: 3 },
-        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 52, shader_location: 4 },
-    ];
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("terminal"),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs"),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: INSTANCE_SIZE,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &attributes,
-            })],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
-        depth_stencil: None,
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache: None,
-    });
-    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("terminal uniform"),
-        size: 32,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let atlas = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("terminal glyphs"),
-        size: wgpu::Extent3d { width: atlas_size.0, height: atlas_size.1, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("terminal"),
-        layout: &layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
-        ],
-    });
-    let capacity = INSTANCE_SIZE * 4096;
-    let vertices = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("terminal quads"),
-        size: capacity,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    Gpu { format, pipeline, uniform, atlas, atlas_size, atlas_generation: None, bind, vertices, capacity }
+/// Helper to construct a full `Args` map for `Terminal` with defaults.
+pub fn default_args(frame: &str) -> Args {
+    Args::default()
+        .with_string("frame", frame)
+        .with_number("font", f64::from(regina_frame::metrics::DEFAULT_FONT))
+        .with_number("padding", 4.0)
+        .with_boolean("focused", true)
+        .with_boolean("scrollbar", true)
+        .with_number("padding_y", 4.0)
+        .with_number("cell_width", 1.0)
+        .with_number("scroll_speed", 1.0)
+        .with_boolean("ligatures", false)
+        .with_string("family", "")
+        .with_string("bg", "")
+        .with_number("bg_opacity", 0.0)
+        .with_string("bg_fit", "cover")
+        .with_number("view_font", 0.0)
 }
-
-fn terminal() -> Box<dyn Surface> {
-    perf::mark("gpu.surface", String::new);
-    Box::new(Terminal::default())
-}
-
-/// The module's surfaces.
-/// The terminal surface's arity: every argument `Terminal::arguments` declares. Exact
-/// checks it against that list on each bind (expo/exact f5da9e75b): a mismatch fails the
-/// bind, the surface never renders, the canvas never reports its size and the terminal
-/// never attaches (it stayed blank on Android).
-const TERMINAL_ARITY: usize = 14;
-
-pub static REGISTRY: Registry = Registry { surfaces: &[("terminal", TERMINAL_ARITY, terminal)], shaders: &[] };
-
-exact_gpu::module!(REGISTRY);
 
 #[cfg(test)]
 mod selection_tests;
@@ -1901,16 +2141,21 @@ mod viewport_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use exact_gpu::Surface;
+    use exact_gpu_surface::{Pinch, Pointer, Stage, Surface, Wheel};
 
     fn press(t: &mut Terminal, code: &str, key: &str, down: bool) {
-        t.input(&InputEvent::Key {
-            code: code.into(),
-            key: key.into(),
+        t.handle_input(Input::Key(Key {
+            code,
+            key,
             down,
             repeat: false,
-            at_ms: 0.0,
-        });
+            modifiers: Modifiers {
+                shift: t.held & mods::SHIFT != 0,
+                control: t.held & mods::CTRL != 0,
+                alt: t.held & mods::ALT != 0,
+                meta: t.held & mods::SUPER != 0,
+            },
+        }));
     }
 
     /// Presses `modifiers` then `code`, answering the font it settled on and the
@@ -1950,16 +2195,12 @@ mod tests {
         assert_eq!(t.max_fps(), 0, "still typing: the next echo is drawn at once");
         t.now_ms = 10_000.0 + ACTIVE_MS;
         assert_eq!(t.max_fps(), 2, "a second later only the cursor blinks");
-        let inputs = |frame: &Frame| -> Vec<Value> {
-            let mut v: Vec<Value> = t.arguments().into_iter().map(|(_, v)| v).collect();
-            v[0] = Value::str(&frame.encode());
-            v
-        };
+        let inputs = |frame: &Frame| default_args(&frame.encode());
         let same = inputs(&Frame::blank(80, 24, fg, bg));
         let echoed = inputs(&Frame::blank(81, 24, fg, bg));
-        t.bind(&same, None).unwrap();
+        t.apply_args(&same).unwrap();
         assert_eq!(t.max_fps(), 2, "the same screen again changes nothing");
-        t.bind(&echoed, None).unwrap();
+        t.apply_args(&echoed).unwrap();
         assert_eq!(t.max_fps(), 0, "output (an echo) is drawn at the display's rate");
     }
 
@@ -1989,10 +2230,7 @@ mod tests {
             }
             for code in ["Digit0", "Numpad0"] {
                 let mut t = Terminal::default();
-                t.input(&InputEvent::Message {
-                    text: "font 20".into(),
-                    at_ms: 0.0,
-                });
+                t.handle_input(Input::Message("font 20"));
                 let default = regina_frame::metrics::DEFAULT_FONT;
                 assert_eq!(
                     chord(&mut t, &[modifier], code, "0"),
@@ -2039,18 +2277,15 @@ mod tests {
         let _ = t.messages();
         let mut rows = 0;
         for _ in 0..16 {
-            let wheel = InputEvent::Wheel {
-                dx: 0.0,
-                dy: cell_h / 8.0,
-                x: 100.0,
-                y: 100.0,
-                shift_key: false,
-                ctrl_key: false,
-                alt_key: false,
-                meta_key: false,
-                at_ms: 0.0,
-            };
-            t.input(&wheel);
+            let wheel = Input::Wheel(Wheel {
+                at: [100.0, 100.0],
+                delta: [0.0, cell_h / 8.0],
+                precise: true,
+                phase: None,
+                modifiers: Modifiers::default(),
+                momentum: false,
+            });
+            t.handle_input(wheel);
             for m in t.messages() {
                 if let Some(n) = m.strip_prefix("scroll ") {
                     rows += n.parse::<i32>().unwrap();
@@ -2060,22 +2295,16 @@ mod tests {
         assert_eq!(rows, 2, "sixteen eighth-row deltas are two rows");
     }
 
-    fn mouse_event(phase: PointerPhase, x: f32, y: f32, buttons: u32) -> InputEvent {
-        InputEvent::Pointer {
-            id: 0,
-            phase,
-            x,
-            y,
-            dx: 0.0,
-            dy: 0.0,
+    fn mouse_event(phase: SurfacePhase, x: f32, y: f32, buttons: u32) -> Input<'static> {
+        let button = if buttons & 2 != 0 { 2 } else if buttons & 4 != 0 { 1 } else { 0 };
+        Input::Pointer(Pointer {
             kind: PointerKind::Mouse,
-            buttons,
-            shift_key: false,
-            ctrl_key: false,
-            alt_key: false,
-            meta_key: false,
-            at_ms: 0.0,
-        }
+            phase,
+            at: [x, y],
+            contact: 0,
+            button,
+            modifiers: Modifiers::default(),
+        })
     }
 
     fn scrolled_terminal() -> Terminal {
@@ -2093,32 +2322,32 @@ mod tests {
         let mut t = scrolled_terminal();
         let l = t.layout.unwrap();
         // A press on the strip at the top of the track scrolls to the oldest row, at once.
-        t.input(&mouse_event(PointerPhase::Down, 395.0, l.origin.1, 1));
+        t.handle_input(mouse_event(SurfacePhase::Down, 395.0, l.origin.1, 1));
         // (A press is also use, W7a: "view 2" goes with it.)
         let sent: Vec<String> = t.messages().into_iter().filter(|m| !m.starts_with("view ")).collect();
         assert_eq!(sent, vec![format!("scroll {}", -800)], "to the top from row 800");
         // A drag to the bottom scrolls to the newest.
-        t.input(&mouse_event(PointerPhase::Move, 395.0, 299.0, 1));
+        t.handle_input(mouse_event(SurfacePhase::Move, 395.0, 299.0, 1));
         let want = (1000 - l.rows as i64) - 800;
         assert_eq!(t.messages(), vec![format!("scroll {want}")]);
         // Released: the next press elsewhere is the terminal's own (a selection starts, no scroll).
-        t.input(&mouse_event(PointerPhase::Up, 395.0, 299.0, 0));
-        t.input(&mouse_event(PointerPhase::Down, 50.0, 50.0, 1));
+        t.handle_input(mouse_event(SurfacePhase::Up, 395.0, 299.0, 0));
+        t.handle_input(mouse_event(SurfacePhase::Down, 50.0, 50.0, 1));
         assert!(t.messages().iter().all(|m| !m.starts_with("scroll")));
     }
 
     #[test]
     fn a_press_beside_the_strip_or_with_nothing_to_scroll_is_not_a_thumb_grab() {
         let mut t = scrolled_terminal();
-        t.input(&mouse_event(PointerPhase::Down, 200.0, 100.0, 1));
+        t.handle_input(mouse_event(SurfacePhase::Down, 200.0, 100.0, 1));
         assert!(t.messages().iter().all(|m| !m.starts_with("scroll")), "the middle of the pane");
         let mut t = scrolled_terminal();
         t.frame.scroll.total = t.frame.scroll.len;
-        t.input(&mouse_event(PointerPhase::Down, 395.0, 100.0, 1));
+        t.handle_input(mouse_event(SurfacePhase::Down, 395.0, 100.0, 1));
         assert!(t.messages().iter().all(|m| !m.starts_with("scroll")), "no scrollback: no thumb");
         let mut t = scrolled_terminal();
         t.scrollbar = false;
-        t.input(&mouse_event(PointerPhase::Down, 395.0, 100.0, 1));
+        t.handle_input(mouse_event(SurfacePhase::Down, 395.0, 100.0, 1));
         assert!(t.messages().iter().all(|m| !m.starts_with("scroll")), "a hidden thumb is not grabbed");
     }
 
@@ -2130,18 +2359,21 @@ mod tests {
         let cell_h = t.layout.unwrap().cell_h;
         t.scroll_speed = 3.0;
         let _ = t.messages();
-        t.input(&InputEvent::Wheel { dx: 0.0, dy: cell_h, x: 100.0, y: 100.0, shift_key: false, ctrl_key: false, alt_key: false, meta_key: false, at_ms: 0.0 });
+        t.handle_input(Input::Wheel(Wheel {
+            at: [100.0, 100.0],
+            delta: [0.0, cell_h],
+            precise: false,
+            phase: None,
+            modifiers: Modifiers::default(),
+            momentum: false,
+        }));
         // Scrolling is strictly local reading: it never sends a VIEW/focus update.
         assert_eq!(t.messages(), vec!["scroll 3".to_string()]);
     }
 
     /// A frame bound with `frame` as its only change from the defaults.
     fn bind_frame(t: &mut Terminal, frame: &Frame) {
-        t.bind(
-            &[Value::str(&frame.encode()), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(""), Value::Number(0.0), Value::str("cover")],
-            None,
-        )
-        .unwrap();
+        t.apply_args(&default_args(&frame.encode())).unwrap();
     }
 
     /// A canvas kept while the terminal it draws changes (#93 kept one for every terminal): the
@@ -2202,27 +2434,36 @@ mod tests {
     }
 
     #[test]
-    fn the_registered_arity_is_every_declared_argument() {
-        // Exact refuses a bind whose registered arity differs from `arguments()`.
-        let (name, arity, make) = REGISTRY.surfaces[0];
-        assert_eq!(name, "terminal");
-        assert_eq!(arity, Terminal::default().arguments().len());
-        assert_eq!(arity, make().arguments().len());
+    fn the_declared_args_match_terminal_contract() {
+        assert_eq!(Terminal::ARGS.len(), 14);
+        assert!(Terminal::ARGS.iter().any(|a| a.name == "frame"));
+        assert!(Terminal::ARGS.iter().any(|a| a.name == "focused"));
+        assert!(Terminal::ARGS.iter().any(|a| a.name == "view_font"));
     }
 
     #[test]
     fn the_family_input_picks_the_font_and_an_unknown_family_keeps_the_bundled_one() {
         let mut t = Terminal::default();
-        assert_eq!(Terminal::default().arguments().iter().find(|(n, _)| *n == "family").map(|(n, v)| (*n, v.clone())), Some(("family", Value::str(""))));
         t.set_scale(1.0);
         t.size(400.0, 300.0);
         let bundled = t.renderer.as_ref().unwrap().glyphs.metrics();
         let bind = |t: &mut Terminal, family: &str| {
-            t.bind(
-                &[Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(family), Value::str(""), Value::Number(0.0), Value::str("cover")],
-                None,
-            )
-            .unwrap()
+            let args = Args::default()
+                .with_string("frame", "")
+                .with_number("font", 13.0)
+                .with_number("padding", 4.0)
+                .with_boolean("focused", true)
+                .with_boolean("scrollbar", true)
+                .with_number("padding_y", 4.0)
+                .with_number("cell_width", 1.0)
+                .with_number("scroll_speed", 1.0)
+                .with_boolean("ligatures", false)
+                .with_string("family", family)
+                .with_string("bg", "")
+                .with_number("bg_opacity", 0.0)
+                .with_string("bg_fit", "cover")
+                .with_number("view_font", 0.0);
+            t.apply_args(&args).unwrap()
         };
         bind(&mut t, "A Family That Is Surely Not Installed 12345");
         assert_eq!(t.renderer.as_ref().unwrap().glyphs.metrics(), bundled, "not installed: JetBrains Mono stays");
@@ -2235,16 +2476,26 @@ mod tests {
     #[test]
     fn the_ligatures_input_reaches_the_renderer_and_defaults_off() {
         let mut t = Terminal::default();
-        assert_eq!(Terminal::default().arguments().iter().find(|(n, _)| *n == "ligatures").map(|(n, v)| (*n, v.clone())), Some(("ligatures", Value::Bool(false))));
         t.set_scale(1.0);
         t.size(400.0, 300.0);
         assert!(!t.renderer.as_ref().unwrap().glyphs.ligatures(), "off unless the setting asks");
         let bind = |t: &mut Terminal, on: bool| {
-            t.bind(
-                &[Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(on), Value::str(""), Value::str(""), Value::Number(0.0), Value::str("cover")],
-                None,
-            )
-            .unwrap()
+            let args = Args::default()
+                .with_string("frame", "")
+                .with_number("font", 13.0)
+                .with_number("padding", 4.0)
+                .with_boolean("focused", true)
+                .with_boolean("scrollbar", true)
+                .with_number("padding_y", 4.0)
+                .with_number("cell_width", 1.0)
+                .with_number("scroll_speed", 1.0)
+                .with_boolean("ligatures", on)
+                .with_string("family", "")
+                .with_string("bg", "")
+                .with_number("bg_opacity", 0.0)
+                .with_string("bg_fit", "cover")
+                .with_number("view_font", 0.0);
+            t.apply_args(&args).unwrap()
         };
         bind(&mut t, true);
         assert!(t.renderer.as_ref().unwrap().glyphs.ligatures());
@@ -2278,8 +2529,22 @@ mod tests {
         std::fs::write(&short, &data[..14]).unwrap();
         assert_eq!(read_rgba(short.to_str().unwrap()), None, "a copy cut short is refused");
         assert_eq!(read_rgba(d.join("none").to_str().unwrap()), None);
-        let inputs = [Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(good.to_str().unwrap()), Value::Number(0.4), Value::str("contain")];
-        t.bind(&inputs, None).unwrap();
+        let args = Args::default()
+            .with_string("frame", "")
+            .with_number("font", 13.0)
+            .with_number("padding", 4.0)
+            .with_boolean("focused", true)
+            .with_boolean("scrollbar", true)
+            .with_number("padding_y", 4.0)
+            .with_number("cell_width", 1.0)
+            .with_number("scroll_speed", 1.0)
+            .with_boolean("ligatures", false)
+            .with_string("family", "")
+            .with_string("bg", good.to_str().unwrap())
+            .with_number("bg_opacity", 0.4)
+            .with_string("bg_fit", "contain")
+            .with_number("view_font", 0.0);
+        t.apply_args(&args).unwrap();
         assert_eq!((t.bg_path.as_str(), t.bg_opacity, t.bg_fit), (good.to_str().unwrap(), 0.4, Fit::Contain));
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -2309,10 +2574,6 @@ mod tests {
     /// A canvas whose picture is taken away (Remove, or its tab switched to a theme without one) lets the texture go.
     #[test]
     fn a_removed_background_image_lets_its_texture_go() {
-        let Some(gpu) = exact_gpu::fixture::device_or_skip(exact_gpu::fixture::device()) else {
-            eprintln!("skipped: no GPU adapter on this machine");
-            return;
-        };
         let d = std::env::temp_dir().join(format!("regina-gpu-bg-unload-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let copy = d.join("a.rgba");
@@ -2321,27 +2582,53 @@ mod tests {
         data.extend(2u32.to_le_bytes());
         data.extend([255u8, 0, 0, 255].repeat(4));
         std::fs::write(&copy, &data).unwrap();
-        let mut t = Terminal::default();
-        let bind = |t: &mut Terminal, path: &str| {
-            t.bind(&[Value::str(""), Value::Number(13.0), Value::Number(4.0), Value::Bool(true), Value::Bool(false), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(path), Value::Number(0.5), Value::str("cover")], None).unwrap();
+        let mut stage = Stage::<Terminal>::new().unwrap();
+        let mk_args = |path: &str| {
+            Args::default()
+                .with_string("frame", "")
+                .with_number("font", 13.0)
+                .with_number("padding", 4.0)
+                .with_boolean("focused", true)
+                .with_boolean("scrollbar", false)
+                .with_number("padding_y", 4.0)
+                .with_number("cell_width", 1.0)
+                .with_number("scroll_speed", 1.0)
+                .with_boolean("ligatures", false)
+                .with_string("family", "")
+                .with_string("bg", path)
+                .with_number("bg_opacity", 0.5)
+                .with_string("bg_fit", "cover")
+                .with_number("view_font", 0.0)
         };
-        t.size(100.0, 80.0);
-        let f = exact_gpu::Frame { width: 100.0, height: 80.0, scale: 1.0, now_ms: 100.0, seekable: true, period_ms: 0.0, children_generation: 0, shader_generation: 0, headroom: 1.0 };
-        bind(&mut t, copy.to_str().unwrap());
-        exact_gpu::fixture::render(&gpu, &mut t, &f).expect("render");
-        assert!(t.background.as_ref().is_some_and(|b| b.texture.is_some()), "the picture is on the GPU");
-        bind(&mut t, "");
-        exact_gpu::fixture::render(&gpu, &mut t, &f).expect("render");
-        assert!(t.background.as_ref().is_none_or(|b| b.texture.is_none()), "and let go once removed");
+        stage.args(&mk_args(copy.to_str().unwrap())).unwrap();
+        stage.run(Duration::from_millis(100)).unwrap();
+        assert!(stage.surface().background.as_ref().is_some_and(|b| b.texture.is_some()), "the picture is on the GPU");
+        stage.args(&mk_args("")).unwrap();
+        stage.run(Duration::from_millis(200)).unwrap();
+        assert!(stage.surface().background.as_ref().is_none_or(|b| b.texture.is_none()), "and let go once removed");
+        // Device loss recovery: device() recreates all handles cleanly.
+        stage.lose();
+        stage.run(Duration::from_millis(300)).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 
     fn bind_focused(t: &mut Terminal, frame: &Frame, focused: bool) {
-        t.bind(
-            &[Value::str(&frame.encode()), Value::Number(13.0), Value::Number(4.0), Value::Bool(focused), Value::Bool(true), Value::Number(4.0), Value::Number(1.0), Value::Number(1.0), Value::Bool(false), Value::str(""), Value::str(""), Value::Number(0.0), Value::str("cover")],
-            None,
-        )
-        .unwrap();
+        let args = Args::default()
+            .with_string("frame", frame.encode())
+            .with_number("font", 13.0)
+            .with_number("padding", 4.0)
+            .with_boolean("focused", focused)
+            .with_boolean("scrollbar", true)
+            .with_number("padding_y", 4.0)
+            .with_number("cell_width", 1.0)
+            .with_number("scroll_speed", 1.0)
+            .with_boolean("ligatures", false)
+            .with_string("family", "")
+            .with_string("bg", "")
+            .with_number("bg_opacity", 0.0)
+            .with_string("bg_fit", "cover")
+            .with_number("view_font", 0.0);
+        t.apply_args(&args).unwrap();
     }
 
     fn fitted(cols: u16, rows: u16, session: u32) -> Frame {
@@ -2487,13 +2774,13 @@ mod tests {
         t.size(400.0, 300.0);
         bind_frame(&mut t, &fitted(80, 24, 3));
         assert_eq!(views(&mut t), vec!["view 2"], "shown and focused: in use");
-        t.lifecycle(Lifecycle::Hidden);
+        t.handle_input(Input::Visibility(false));
         assert_eq!(views(&mut t), vec!["view 0"], "the app went to the background");
-        t.lifecycle(Lifecycle::Visible);
+        t.handle_input(Input::Visibility(true));
         assert_eq!(views(&mut t), vec!["view 2"], "back in front");
-        t.lifecycle(Lifecycle::Interrupted);
+        t.handle_input(Input::Focus(false));
         assert_eq!(views(&mut t), vec!["view 1"], "the window lost the focus");
-        t.lifecycle(Lifecycle::Resumed);
+        t.handle_input(Input::Focus(true));
         assert_eq!(views(&mut t), vec!["view 2"]);
         bind_focused(&mut t, &fitted(80, 24, 3), false);
         assert_eq!(views(&mut t), vec!["view 1"], "another pane has the focus");
@@ -2503,37 +2790,38 @@ mod tests {
         bind_frame(&mut t, &fitted(120, 30, 3));
         assert!(views(&mut t).is_empty());
         // A press is use: "focused" again, at most once a second.
-        t.input(&mouse_event(PointerPhase::Down, 50.0, 50.0, 1));
-        t.input(&mouse_event(PointerPhase::Up, 50.0, 50.0, 1));
+        t.handle_input(mouse_event(SurfacePhase::Down, 50.0, 50.0, 1));
+        t.handle_input(mouse_event(SurfacePhase::Up, 50.0, 50.0, 1));
         assert_eq!(views(&mut t), vec!["view 2"]);
         // Another terminal opened in this canvas: it hears how it is shown.
         bind_frame(&mut t, &fitted(80, 24, 4));
         assert_eq!(views(&mut t), vec!["view 2"]);
-        t.lifecycle(Lifecycle::Interrupted);
+        t.handle_input(Input::Focus(false));
         assert_eq!(views(&mut t), vec!["view 1"]);
-        // A wheel over the window behind (Linux, Windows scroll it without
-        // focusing it) is not the window in front: were it said, the screen
-        // would keep the size while it stays behind and the phone could
-        // never take it.
-        let wheel = |at_ms: f64| InputEvent::Wheel { dx: 0.0, dy: 40.0, x: 50.0, y: 50.0, shift_key: false, ctrl_key: false, alt_key: false, meta_key: false, at_ms };
-        t.input(&wheel(5000.0));
-        t.input(&wheel(9000.0));
+        // A wheel over the window behind is reading, not a focus.
+        let wheel = || {
+            Input::Wheel(Wheel {
+                at: [50.0, 50.0],
+                delta: [0.0, 40.0],
+                precise: false,
+                phase: None,
+                modifiers: Modifiers::default(),
+                momentum: false,
+            })
+        };
+        t.now_ms = 5000.0;
+        t.handle_input(wheel());
+        t.now_ms = 9000.0;
+        t.handle_input(wheel());
         assert!(views(&mut t).is_empty(), "a wheel behind says nothing");
         assert_eq!(t.view_now(), view::VISIBLE);
-        t.lifecycle(Lifecycle::Resumed);
+        t.handle_input(Input::Focus(true));
         assert_eq!(views(&mut t), vec!["view 2"]);
-        // In front, a wheel is reading, not a focus (W7a: the screen focused last has the size):
-        // scrolling the desktop's window to read never takes the size back from the phone.
-        t.input(&wheel(20000.0));
+        t.now_ms = 20000.0;
+        t.handle_input(wheel());
         assert!(views(&mut t).is_empty(), "a wheel in front is not a focus");
-        // A press is.
-        let press = match mouse_event(PointerPhase::Down, 50.0, 50.0, 1) {
-            InputEvent::Pointer { id, phase, x, y, dx, dy, kind, buttons, shift_key, ctrl_key, alt_key, meta_key, .. } => {
-                InputEvent::Pointer { id, phase, x, y, dx, dy, kind, buttons, shift_key, ctrl_key, alt_key, meta_key, at_ms: 30000.0 }
-            }
-            other => other,
-        };
-        t.input(&press);
+        t.now_ms = 30000.0;
+        t.handle_input(mouse_event(SurfacePhase::Down, 50.0, 50.0, 1));
         assert_eq!(views(&mut t), vec!["view 2"], "a press in front is a focus");
     }
 
@@ -2693,17 +2981,15 @@ mod tests {
         f.modes = regina_frame::frame::modes::MOUSE;
         bind_frame(&mut t, &f);
         let _ = t.messages();
-        t.input(&InputEvent::Wheel {
-            dx: 0.0,
-            dy: -l.cell_h * 2.0,
-            x: 100.0,
-            y: 100.0,
-            shift_key: false,
-            ctrl_key: false,
-            alt_key: false,
-            meta_key: false,
-            at_ms: 100.0,
-        });
+        t.now_ms = 100.0;
+        t.handle_input(Input::Wheel(Wheel {
+            at: [100.0, 100.0],
+            delta: [0.0, -l.cell_h * 2.0],
+            precise: false,
+            phase: None,
+            modifiers: Modifiers::default(),
+            momentum: false,
+        }));
         assert_eq!(t.messages(), vec!["scroll -2".to_string()], "main-screen wheel must scroll locally and never send wheel or view");
     }
 
@@ -2751,16 +3037,63 @@ mod tests {
         bind_frame(&mut t, &f);
         assert!(t.blinking(), "focused visible window with blinking cursor blinks");
 
-        t.lifecycle(Lifecycle::Interrupted);
+        t.handle_input(Input::Focus(false));
         assert!(!t.blinking(), "unfocused window must not request cursor blink frames");
 
-        t.lifecycle(Lifecycle::Resumed);
+        t.handle_input(Input::Focus(true));
         assert!(t.blinking(), "resumed window resumes cursor blink");
 
-        t.lifecycle(Lifecycle::Hidden);
+        t.handle_input(Input::Visibility(false));
         assert!(!t.blinking(), "hidden window must not request cursor blink frames");
 
-        t.lifecycle(Lifecycle::Visible);
+        t.handle_input(Input::Visibility(true));
         assert!(t.blinking(), "visible window resumes cursor blink");
+    }
+
+    #[test]
+    fn exact3_ime_edit_and_text_cursor_and_screen_reader_work() {
+        let mut stage = Stage::<Terminal>::new().unwrap();
+        let mut f = Frame::blank(40, 10, Rgb::new(220, 220, 220), Rgb::new(10, 10, 10));
+        f.cells[0].text = "$".into();
+        f.cells[2].text = "h".into();
+        f.cells[3].text = "i".into();
+        f.cursor = Some(regina_frame::FrameCursor {
+            col: 4,
+            row: 0,
+            shape: regina_frame::CursorShape::Block,
+            color: Rgb::new(220, 220, 220),
+            text_color: Rgb::new(10, 10, 10),
+            blinking: false,
+            wide: false,
+        });
+        stage.args(&default_args(&f.encode())).unwrap();
+        stage.read(true);
+        stage.run(Duration::from_millis(16)).unwrap();
+        let desc = stage.description().expect("screen reader description");
+        assert!(desc.starts_with("$ hi"), "unexpected screen reader text: {desc:?}");
+
+        // IME compose -> commit -> delete flow.
+        stage.input(Input::Edit(&Edit::Compose { text: "にほん".into(), marked: [0, 3] }));
+        assert_eq!(stage.surface().ime_draft, "にほん");
+        stage.input(Input::Edit(&Edit::Commit("日本\n".into())));
+        assert!(stage.surface().ime_draft.is_empty());
+        let mut msgs = Vec::new();
+        while let Some(m) = stage.message() {
+            msgs.push(m);
+        }
+        assert!(msgs.iter().any(|m| m.contains("Enter")), "commit newline posts Enter: {msgs:?}");
+        stage.input(Input::Edit(&Edit::Delete { before: 1, after: 0, code_points: true }));
+        let mut del_msgs = Vec::new();
+        while let Some(m) = stage.message() {
+            del_msgs.push(m);
+        }
+        assert!(del_msgs.iter().any(|m| m.contains("Backspace")), "delete posts Backspace: {del_msgs:?}");
+
+        // Pinch zoom updates font size (gesture starts with Down, then Move, then Up).
+        let before = stage.surface().font;
+        stage.input(Input::Pinch(Pinch { at: [100.0, 100.0], scale: 1.0, phase: SurfacePhase::Down }));
+        stage.input(Input::Pinch(Pinch { at: [100.0, 100.0], scale: 1.25, phase: SurfacePhase::Move }));
+        stage.input(Input::Pinch(Pinch { at: [100.0, 100.0], scale: 1.0, phase: SurfacePhase::Up }));
+        assert!(stage.surface().font > before);
     }
 }

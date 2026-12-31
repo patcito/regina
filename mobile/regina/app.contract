@@ -24,9 +24,10 @@
 // to the keychain/keystore through the data crate's secret store.
 
 use EmptyState, Badge from "exact:content"
-use barcode-scanner, getSupportedFormats, BarcodeFormat, DetectedBarcode, ScannerRefusal from "@exact/barcode-scanner"
+use barcode-scanner, DetectedBarcode, ScannerRefusal from "@exact/barcode-scanner"
 use scheduleLocal, setAppBadge, clearAppBadge from "@exact/notifications"
-use TerminalCanvas, PaneCanvas, Span, Line, TermFrame from "./terminal.contract"
+use readText, readImage, ClipboardText, ClipboardImage from "@exact/clipboard"
+use TerminalCanvas, TerminalPreview, PaneCanvas, Span, Line, TermFrame from "./terminal.contract"
 
 // The desktop's text font, as 0.1.27's (`ui_font` Geist, shipped with the app; the file is its own, byte for byte,
 // OFL-1.1 in assets/fonts/OFL-Geist.txt). One static face: 0.1.27 drew every weight with it too.
@@ -42,21 +43,21 @@ keyframes workingSpin:
 routes nav:
   home "/":
     terminal "/terminal/:id"
-    switcher "/switcher"
-    overview "/overview"
-    connect "/connect"
-    manual "/connect/manual"
-    scan "/connect/scan"
-    pair "/pair"
-    settings "/settings"
+    switcher "/switcher" fullscreen
+    overview "/overview" fullscreen
+    connect "/connect" modal
+    manual "/connect/manual" modal
+    scan "/connect/scan" modal
+    pair "/pair" modal
+    settings "/settings" modal
     page "/settings/:page"
     host "/settings/host/:id"
-    palette "/palette"
-    keys "/keys"
-    goto "/goto"
-    files "/files"
-    blocks "/blocks"
-    media "/media"
+    palette "/palette" modal
+    keys "/keys" modal
+    goto "/goto" modal
+    files "/files" fullscreen
+    blocks "/blocks" fullscreen
+    media "/media" fullscreen
 
 type Time = {
   epochAtZero: number,
@@ -1422,7 +1423,6 @@ component Regina:
   resource check = checkManual(mAddress, mPort, mFingerprint, mToken, mName) as shape Check else empty(ok=false)
   resource deepPairing = parsePairing(deepPayload) when deepPayload != "" as shape Pairing else empty(ok=false)
   resource scannedPairing = parsePairing(scanPayload) when scanPayload != "" as shape Pairing else empty(ok=false)
-  resource formats = getSupportedFormats() as shape BarcodeFormat[] else empty()
 
   // The previous (desktop) app's settings, once: this computer only (a phone answers found=false).
   resource legacy = legacySettings() when !legacySettingsApplied as shape LegacySettings else empty(found=false, themeId="", appearance="", fontFamily="", fontSize=0, echoPrediction="", predictionUnderline="", optionAsAlt="") transient
@@ -1467,7 +1467,8 @@ component Regina:
   mutation worktreeEdited as shape Reply queue refreshes wt, home then afterWorktree
   mutation notified as shape Reply
   mutation notifyAcked as shape Reply
-  // Exact 3: barcode-scanner view replaces getUserMedia + stopTrack + notificationStatus mutations.
+  mutation clipTextRead as shape ClipboardText then afterClipText
+  mutation clipImageRead as shape ClipboardImage then afterClipImage
 
   derive themeAll = themeList.concat(themeExtra)
   derive darkNow = appearance == "dark" || (appearance == "auto" && sysApp == "dark")
@@ -1636,7 +1637,7 @@ component Regina:
   derive canSend = !desktop
   // A desktop saves a download into its Downloads folder; a phone has none, so it reads the file and hands it to the share sheet.
   derive dlVerb = desktop ? "download" : "download-share"
-  derive canScan = !desktop && formats.includes("qr_code") && scanUnavailable == ""
+  derive canScan = !desktop && (page.platform == "ios" || page.platform == "macos" || page.platform == "android" || page.platform == "web") && scanUnavailable == ""
   derive filtering = statusFilter.length > 0 || hostFilter != ""
   derive aimedHost = match first(hostList.filter(h => h.id == aimed)) { case some(h) => h.name, case none => "" }
   derive hostIsLocal = match first(hostList.filter(h => h.id == home.activeHost)) { case some(h) => h.local, case none => false }
@@ -1671,9 +1672,9 @@ component Regina:
     after(1, postAlert)
   action postAlert:
     if home.alertSeq > notifiedSeq && home.alertTitle != "":
-      // Exact 3 @exact/notifications uses scheduleLocal (no immediate showNotification or notificationclick event).
-      scheduleLocal(id=home.alertTag, title=home.alertTitle, body=(notifyBodies ? home.alertBody : ""), requestPermission=true)
-      // Linux has no notification module: the data crate raises the desktop's own (a no-op elsewhere).
+      if page.platform != "linux":
+        scheduleLocal(id=alertToken, title=home.alertTitle, body=(notifyBodies ? home.alertBody : ""), tapUrl=path("terminal", home.alertTag), requestPermission=true)
+      // Linux: the data crate raises the desktop's own notification when needed (a no-op elsewhere).
       if desktop:
         send notified = alertNotify(home.alertTitle, (notifyBodies ? home.alertBody : ""), alertToken)
     notifiedSeq = home.alertSeq
@@ -1756,10 +1757,11 @@ component Regina:
   task badge when home.attention != badged key=home.attention:
     after(1, setBadgeNow)
   action setBadgeNow:
-    if home.attention > 0:
-      setAppBadge(count=home.attention)
-    else:
-      clearAppBadge()
+    if page.platform == "ios" || page.platform == "macos" || page.platform == "web":
+      if home.attention > 0:
+        setAppBadge(count=home.attention)
+      else:
+        clearAppBadge()
     badged = home.attention
 
   // When the app returns to the foreground (or window regains focus), wake any host
@@ -1845,9 +1847,7 @@ component Regina:
   action shareDownload:
     if nth(dlReady, 3) == "video":
       mediaVideoSrc = nth(dlReady, 0)
-    elif nth(dlReady, 3) == "open":
-      share(title=nth(dlReady, 1), files=[nth(dlReady, 0)])
-    else:
+    elif page.platform != "linux":
       share(title=nth(dlReady, 1), files=[nth(dlReady, 0)])
   // ---- embedded full-screen media viewer (images + videos) ----
   action openMedia(key: string, path: string):
@@ -3477,15 +3477,15 @@ component Regina:
     endTrack()
     scanPayload = ""
     nav = back(nav)
-  action onBarcodeDetect(barcode: DetectedBarcode):
-    if scanPayload == "" && barcode.rawValue.startsWith("regina:"):
-      scanPayload = barcode.rawValue
+  action onBarcodeDetect(rawValue: string):
+    if scanPayload == "" && rawValue.startsWith("regina:"):
+      scanPayload = rawValue
       if !pending(paired):
-        send paired = pairPayload(barcode.rawValue, false, demoMode)
+        send paired = pairPayload(rawValue, false, demoMode)
       if haptics:
         haptic("success")
-  action onBarcodeUnavailable(refusal: ScannerRefusal):
-    scanUnavailable = refusal.message
+  action onBarcodeUnavailable(message: string):
+    scanUnavailable = message
   // A pairing link pairs once, as it opens. A gated task arms again on every commit
   // that reopens its gate (Exact, contract-grammar "A gated task"), and `pending(paired)`
   // reopens this one each time a pairing settles: so the visit it paired is kept in
@@ -3578,16 +3578,26 @@ component Regina:
     showPicker("send-photo")
   action sendFile:
     showPicker("send-file")
-  // The image on the clipboard (a screenshot, a copied photo), sent like a picked photo; text on it is pasted as text.
-  // Android reads the clipboard only while the app's window has focus, and a menu's popup holds it until it is gone:
-  // the read waits for the menu to close.
+  // The image on the clipboard (a screenshot, a copied photo), read via @exact/clipboard and sent like a picked photo.
   action pasteImage:
-    pasteImageWant = pasteImageWant + 1
-  task pasteImageLater when pasteImageWant > 0 key=pasteImageWant:
-    after(350, pasteImageNow)
-  action pasteImageNow:
-    if termKey != "":
-      send termSent = terminalClipImage(termKey, "")
+    if page.platform == "linux" || page.platform == "windows":
+      if termKey != "":
+        send termSent = terminalMessage(termKey, "paste-image")
+    elif termKey != "":
+      send clipImageRead = readImage()
+  action afterClipImage:
+    match clipImageRead:
+      some(img):
+        match img.path:
+          some(p):
+            if termKey != "" && p != "":
+              send termSent = terminalClipImage(termKey, p)
+            else:
+              toast = "The clipboard has no image"
+          none:
+            toast = "The clipboard has no image"
+      none:
+        toast = "The clipboard has no image"
   action filesPicked(files: Picked[]):
     if termKey != "" && files.length > 0:
       send termSent = terminalUpload(termKey, files.map(f => `${f.name}\t${f.path}`).join("\n"))
@@ -3674,15 +3684,23 @@ component Regina:
   // crate reads none on a phone, and the long-press menu's Paste did nothing on Android. As for Paste Image, the
   // read waits for the menu to close (Android reads the clipboard only while the window has focus).
   action pasteClipboard:
-    if page.platform == "linux":
+    if page.platform == "linux" || page.platform == "windows":
       send termSent = terminalMessage(termKey, "paste")
-    else:
-      pasteTextWant = pasteTextWant + 1
-  task pasteTextLater when pasteTextWant > 0 key=pasteTextWant:
-    after(350, pasteTextNow)
-  action pasteTextNow:
-    if termKey != "":
-      send termSent = terminalClipImage(termKey, "text")
+    elif termKey != "":
+      send clipTextRead = readText()
+  action afterClipText:
+    match clipTextRead:
+      some(c):
+        match c.text:
+          some(t):
+            if termKey != "" && t != "":
+              send termSent = terminalPaste(termKey, t)
+            else:
+              toast = "The clipboard is empty"
+          none:
+            toast = "The clipboard is empty"
+      none:
+        toast = "The clipboard is empty"
   action afterPaneMsg:
     let link = match paneSent { case some(r) => r.open, case none => "" }
     let note = match paneSent { case some(r) => r.notice, case none => "" }
@@ -3746,7 +3764,7 @@ component Regina:
     if t == "select-menu" || t == "select-finish":
       if t == "select-finish":
         send termSent = terminalMessage(termKey, "select-done")
-      if desktop:
+      if desktop && page.platform != "ios" && page.platform != "android" && page.platform != "linux":
         showPopover("term-ctx")
       else:
         selBar = true
@@ -3880,7 +3898,8 @@ component Regina:
     send termSent = terminalMessage(termKey, "copy-all")
     toast = "Copied"
   action shareScreen:
-    share(title=term.title, text=term.lines.map(l => l.spans.map(s => s.text).join("")).join("\n"))
+    if page.platform != "linux":
+      share(title=term.title, text=term.lines.map(l => l.spans.map(s => s.text).join("")).join("\n"))
   action fontBigger:
     fontSize = min(28, fontSize + 1)
   action fontSmaller:
@@ -4060,7 +4079,10 @@ component Regina:
     send exported = exportDiagnostics(about.version, demoMode)
   action afterExport:
     if replyId(exported) != "":
-      share(title="regina-diagnostics.txt", files=[replyId(exported)])
+      if page.platform != "linux":
+        share(title="regina-diagnostics.txt", files=[replyId(exported)])
+      else:
+        toast = reply(exported)
     else:
       toast = reply(exported)
   action clearLogs:
@@ -4070,10 +4092,18 @@ component Regina:
   provide:
     ui
   view:
-    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow color-scheme=ui.scheme accent-color=ui.accent background-color=ui.bg color=ui.fg keycapture=shortcut focusin=focusSeen focusout=focusGone resize=windowSized testId="app" width="100%" height="100%" font-family=(desktop ? "Geist" : "system-ui"):
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow color-scheme=(ui.scheme == "light" ? "light" : "dark") accent-color=ui.accent background-color=ui.bg color=ui.fg keycapture=shortcut focusin=focusSeen focusout=focusGone resize=windowSized testId="app" width="100%" height="100%" font-family=(desktop ? "Geist" : "system-ui"):
+      if (page.platform == "macos" || page.platform == "windows") && trayOn:
+        button -exact-menu="status" aria-label="Regina" title=(home.attention > 0 ? `Regina (${home.attention} waiting)` : "Regina") popovertarget="tray-menu" press=openTerminal(termKey != "" ? termKey : activeTabKey):
+          image "symbol:icon.program" alt="" aria-hidden=true
+        column id="tray-menu" role="menu" popover="auto":
+          button "New Session" press=newSession(home.activeHost, "") popovertarget="tray-menu" popovertargetaction="hide"
+          button "Settings" press=openSettings popovertarget="tray-menu" popovertargetaction="hide"
+          for r in waitingRows.slice(0, 6) key=r.key:
+            button r.title press=openTerminal(r.key) popovertarget="tray-menu" popovertargetaction="hide"
       for e in stack(nav) key=e.id:
         if e.name == "home":
-          column navigationKey=`${e.id}` navigationSplit=(lay.sidebarShown ? (desktop ? sideSplit : "split") : "none") navigationScroll="sessions" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-home":
+          column navigationKey=`${e.id}` navigationSplit=(page.platform == "linux" ? "none" : (lay.sidebarShown ? (desktop ? sideSplit : "split") : "none")) navigationScroll="sessions" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-home":
             // An empty state is centred in the whole pane, as the split's "No Selection" beside it is
             // (EmptyState centres in the space below the header, which sat it low). The header is
             // after it, so it stays above it and its buttons stay reachable.
@@ -4115,17 +4145,18 @@ component Regina:
                     text "Clear Filters"
             // The split's detail pane before a terminal opens: an EmptyState, centred in the pane
             // by the same rule as the list's above (the host's own "No Selection" is centred apart).
-            column navigationSplit="placeholder" display="flex" position="absolute" inset=0 testId="detail-empty":
-              EmptyState(
-                symbol="symbol:layers",
-                title="No Selection",
-                message="Open a session to see its terminal here."
-              )
-            if desktop:
+            if page.platform != "linux":
+              column navigationSplit="placeholder" display="flex" position="absolute" inset=0 testId="detail-empty":
+                EmptyState(
+                  symbol="symbol:layers",
+                  title="No Selection",
+                  message="Open a session to see its terminal here."
+                )
+            if page.platform != "ios" && desktop:
               // The desktop sidebar's head: searchable machine/session switcher trigger with shortcut hint, search and sidebar toggle.
               row align-items="center" gap=4 padding="0 8px 0 8px" height=36 flex-shrink=0 testId="side-header":
                 button press=openSwitcherMenu aria-label="Switch Machine or Session" aria-expanded=switcherOpen appearance="none" padding="4px 6px" border-radius=7 background-color=(switcherOpen ? ui.fill : "transparent") display="flex" align-items="center" gap=7 flex=1 min-width=0 testId="host-pill":
-                  image "assets/regina-logo.svg" alt=""
+                  image "assets/icon.png" alt=""
                     width=20
                     height=20
                     object-fit="contain"
@@ -4177,9 +4208,9 @@ component Regina:
                   margin="0 8px 4px"
                   width="calc(100% - 16px)"
             else:
-              header display="flex" flex-wrap="wrap" align-items="center" gap=8 padding="8px 16px":
+              header appearance="none" display="flex" flex-wrap="wrap" align-items="center" gap=8 padding="8px 16px":
                 button popovertarget="host-menu" aria-label="Switch Host" testId="host-pill":
-                  image "assets/regina-logo.svg" alt=""
+                  image "assets/icon.png" alt=""
                     width=28
                     height=28
                     object-fit="contain"
@@ -4277,7 +4308,7 @@ component Regina:
             elif !home.ready:
               column flex=1 align-items="center" justify-content="center":
                 progress aria-label="Loading sessions" testId="loading"
-            elif desktop:
+            elif page.platform == "linux" || desktop:
               // The desktop sidebar: Spaces (a slim row each, grouped under its machine) over the Agents panel, as the old app's.
               // One column, measured: dragging the Agents panel's top edge moves the share between the two lists (the layout's weights).
               column flex=1 min-height=0 display="flex" flex-direction="column" resize=listsSized testId="side-lists":
@@ -4294,16 +4325,15 @@ component Regina:
                   for h in home.hosts key=h.id:
                     column flex-shrink=0 padding-top=8:
                       column flex-shrink=0:
-                        row gap=7 align-items="center" height=28 padding="0 4px 0 8px" border-radius=7 background-color=ui.raised border-width=1 border-style="solid" border-color=ui.border opacity=(hostDragId == h.id ? 0.45 : (h.stateKind == "online" ? 1 : 0.7)) drop=hostDropped(h.id) hover=sideHovered(`host-${h.id}`) contextmenu=aimHost(h.id, h.name, h.stateKind) contextPopover="hostblock-menu" testId=`host-${h.id}`:
+                        row gap=7 align-items="center" height=28 padding="0 4px 0 8px" border-radius=7 background-color=ui.raised border-width=1 border-style="solid" border-color=ui.border opacity=(hostDragId == h.id ? 0.45 : (h.stateKind == "online" ? 1 : 0.7)) hover=sideHovered(`host-${h.id}`) contextmenu=aimHost(h.id, h.name, h.stateKind) contextPopover="hostblock-menu" testId=`host-${h.id}`:
                           image h.symbol aria-hidden=true
                             color=ui.fg
                             width=14
                             height=14
                             testId=`host-icon-${h.id}`
-                          text h.name font-size=11
+                          text h.name.toUpperCase() font-size=11
                             font-weight=700
                             letter-spacing=0.6
-                            text-transform="uppercase"
                             color=ui.fg
                             flex=1
                             min-width=0
@@ -4316,7 +4346,7 @@ component Regina:
                               max-width=90
                               flex-shrink=1
                               testId=`host-state-${h.id}`
-                          if sideHover == `host-${h.id}`:
+                          if page.platform != "ios" && sideHover == `host-${h.id}`:
                             button press=aimHost(h.id, h.name, h.stateKind) popovertarget="hostblock-menu" aria-label=`${h.name} Actions` appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`host-more-${h.id}`:
                               image "symbol:more" color=ui.muted width=13 height=13
                           button press=wsDo("space.new", h.id, "", "", "") aria-label=`New Space on ${h.name}` disabled=(h.stateKind != "online") appearance="none" width=20 height=20 border-radius=5 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`host-new-${h.id}`:
@@ -4339,7 +4369,7 @@ component Regina:
                       if !collapsed.includes(`host-${h.id}`):
                         for s in h.sections key=s.key:
                           if s.space != "":
-                            row align-items="center" gap=2 height=30 margin-top=2 padding="0 4px 0 8px" border-radius=8 background-color=(s.rows.filter(r => r.key == termKey).length > 0 ? ui.fill : "transparent") opacity=(spaceDragId == s.space && spaceDragHost == h.id ? 0.45 : 1) drop=spaceDropped(h.id, s.space, s.machine, s.pos) hover=sideHovered(s.key) testId=`section-${s.key}`:
+                            row align-items="center" gap=2 height=30 margin-top=2 padding="0 4px 0 8px" border-radius=8 background-color=(s.rows.filter(r => r.key == termKey).length > 0 ? ui.fill : "transparent") opacity=(spaceDragId == s.space && spaceDragHost == h.id ? 0.45 : 1) hover=sideHovered(s.key) testId=`section-${s.key}`:
                               if s.rows.length > 0:
                                 link id="row" href=path("terminal", spaceOpenKey(recentTerms, s.rows.map(r => r.key))) pointerup=sideUp contextmenu=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) contextPopover="space-menu" display="flex" align-items="center" gap=8 flex=1 min-width=0 height="100%" testId=`space-${s.key}`:
                                   // A worktree under its repo's main checkout (0.1.27's ├─ └─).
@@ -4389,7 +4419,7 @@ component Regina:
                                     line-clamp=1
                                     flex-shrink=0
                                     max-width="62%"
-                              if sideHover == s.key:
+                              if page.platform != "ios" && sideHover == s.key:
                                 button press=aimSection(h.id, s.space, s.name, s.pos, s.canUp, s.canDown) popovertarget="space-menu" aria-label=`${s.name} Actions` appearance="none" width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`space-more-${s.key}`:
                                   image "symbol:more" color=ui.muted width=14 height=14
                               elif s.rows.filter(r => r.status == "blocked").length > 0:
@@ -4479,18 +4509,19 @@ component Regina:
                 if agentRows.length > 0:
                   column flex-shrink=0 height=`${floor(agentsShareNow * 1000) / 10}%` min-height=90 position="relative" border-top-width=1 border-top-style="solid" border-top-color=ui.border testId="agents-panel":
                     // Its top edge moves the border between the lists (written to the layout on release).
-                    view position="absolute"
-                      left=0
-                      right=0
-                      top=-3
-                      height=7
-                      z-index=2
-                      cursor="row-resize"
-                      touch-action="none"
-                      pan=agentsDragged
-                      panrelease=agentsDropped
-                      aria-label="Resize the Agents Panel"
-                      testId="agents-resize"
+                    if page.platform != "linux":
+                      view position="absolute"
+                        left=0
+                        right=0
+                        top=-3
+                        height=7
+                        z-index=2
+                        cursor="row-resize"
+                        touch-action="none"
+                        pan=agentsDragged
+                        panrelease=agentsDropped
+                        aria-label="Resize the Agents Panel"
+                        testId="agents-resize"
                     row align-items="center" padding="8px 8px 2px 14px" height=30 flex-shrink=0:
                       text "Agents" font-size=11.5 color=ui.muted flex=1 testId="agents-title"
                       button popovertarget="filter-menu" aria-label="Filter Agents" appearance="none" width=22 height=22 border-radius=6 display="flex" align-items="center" justify-content="center" testId="agents-filter":
@@ -4535,16 +4566,25 @@ component Regina:
                                         min-width=0
                                         testId=`agent-title-${r.key}`
                                       if r.status == "running":
-                                        image "assets/icons/spinner.svg" alt=""
-                                          aria-label="Working"
-                                          color=workingInk
-                                          -exact-tint-color=workingInk
-                                          width=12
-                                          height=12
-                                          object-fit="contain"
-                                          flex-shrink=0
-                                          animation="workingSpin 900ms steps(9) infinite"
-                                          testId=`agent-spin-${r.key}`
+                                        if page.platform == "linux":
+                                          image "symbol:icon.spinner" alt=""
+                                            aria-label="Working"
+                                            color=workingInk
+                                            width=12
+                                            height=12
+                                            object-fit="contain"
+                                            flex-shrink=0
+                                            testId=`agent-spin-${r.key}`
+                                        else:
+                                          image "symbol:icon.spinner" alt=""
+                                            aria-label="Working"
+                                            color=workingInk
+                                            width=12
+                                            height=12
+                                            object-fit="contain"
+                                            flex-shrink=0
+                                            animation="workingSpin 900ms steps(9) infinite"
+                                            testId=`agent-spin-${r.key}`
                                       elif r.status == "blocked":
                                         view width=6
                                           height=6
@@ -4615,12 +4655,20 @@ component Regina:
                                 min-width=0
                                 line-clamp=1
                                 testId=`agent-title-${r.key}`
-                              TabStatus(
-                                status=r.status,
-                                agent=true,
-                                size=12,
-                                tid=`agent-status-${r.key}`
-                              )
+                              if page.platform == "linux":
+                                TabStatusStatic(
+                                  status=r.status,
+                                  agent=true,
+                                  size=12,
+                                  tid=`agent-status-${r.key}`
+                                )
+                              else:
+                                TabStatus(
+                                  status=r.status,
+                                  agent=true,
+                                  size=12,
+                                  tid=`agent-status-${r.key}`
+                                )
                               text r.ago font="-exact-caption1"
                                 color=ui.muted
                                 font-variant-numeric="tabular-nums"
@@ -4704,7 +4752,7 @@ component Regina:
                             button id=`close-${r.key}` press=askClose(r.key, r.title) destructive=true aria-label="Close" flex-shrink=0 scroll-snap-align="start" testId=`swipe-close-${r.key}`:
                               image "symbol:close"
                               text "Close"
-            if desktop && lay.sidebarShown:
+            if page.platform != "linux" && desktop && lay.sidebarShown:
               // The sidebar's right edge: dragging it sizes the sidebar (layout.resize sidebar px on release, 200 to 480).
               view position="absolute"
                 top=0
@@ -4731,7 +4779,7 @@ component Regina:
                     height=16
                 button press=openOverview aria-label="Tab Overview" appearance="none" width=28 height=28 border-radius=6 display="flex" align-items="center" justify-content="center" disabled=(home.hosts.length == 0) testId="open-overview":
                   image "symbol:layers" color=ui.muted width=16 height=16
-                button popovertarget="home-menu" aria-label="More" appearance="none" width=28 height=28 border-radius=6 display="flex" align-items="center" justify-content="center" testId="home-more":
+                button popovertarget="desk-home-menu" aria-label="More" appearance="none" width=28 height=28 border-radius=6 display="flex" align-items="center" justify-content="center" testId="home-more":
                   image "symbol:more" color=ui.muted width=16 height=16
             else:
               footer display="flex" align-items="center" gap=16 padding="8px 16px":
@@ -4746,10 +4794,36 @@ component Regina:
                   image (filtering ? "symbol:icon.filter-on" : "symbol:filter")
                 button press=openSwitcher aria-label="Show All Terminals" buttonStyle="filled" disabled=(home.hosts.length == 0) testId="open-switcher":
                   image "symbol:layers"
+            column id="host-menu" popover="auto" role="menu" aria-label="Hosts":
+              for h in home.hosts key=h.id:
+                button role="menuitemradio" aria-checked=h.active press=chooseHost(h.id) popovertarget="host-menu" popovertargetaction="hide" testId=`menu-host-${h.id}`:
+                  text h.name
+                  text h.stateLabel
+              hr
+              button press=openConnect popovertarget="host-menu" popovertargetaction="hide" testId="menu-pair":
+                image "symbol:add"
+                text "Connect to Remote Host"
+            column id="home-menu" popover="auto" role="menu":
+              if !desktop:
+                button press=openGoto popovertarget="home-menu" popovertargetaction="hide" disabled=(home.hosts.length == 0) testId="menu-goto":
+                  image "symbol:search"
+                  text "Go to…"
+              button press=openConnect popovertarget="home-menu" popovertargetaction="hide" testId="menu-connect":
+                image "symbol:add"
+                text "Connect to Remote Host"
+              button press=pullRefresh popovertarget="home-menu" popovertargetaction="hide" testId="menu-refresh":
+                image "symbol:refresh"
+                text "Reconnect All"
+              button press=wsDo("space.new", home.activeHost, "", "", "") popovertarget="home-menu" popovertargetaction="hide" disabled=(home.hosts.length == 0) testId="menu-new-space":
+                image "symbol:add"
+                text "New Space"
+              button press=openPage("hosts") popovertarget="home-menu" popovertargetaction="hide" testId="menu-hosts":
+                image "symbol:icon.host-desktop"
+                text "Manage Hosts"
         if e.name == "terminal":
           // Its header and key bar pad by the safe area themselves, so the host does not clear those
           // edges as well (that doubled them on Android); overview and switcher below are the same.
-          column navigationKey=`${e.id}` navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg drop=termDropped testId="route-terminal":
+          column navigationKey=`${e.id}` navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=(ui.scheme == "light" ? "light" : "dark") background-color=ui.bg testId="route-terminal":
             // The desktop has no header: its tab strip is the top of the terminal (Pat's reference), and says where
             // the terminal is in its tabs' titles and the hover card (space, machine and host).
             if desktop:
@@ -4770,7 +4844,7 @@ component Regina:
                         // The tab: its icon, its title (the name given it, else where it is), its status, and a close
                         // button on the open and the hovered tab (its place kept on the others, so nothing moves).
                         row id=`tabat-${t.key}` align-items="center" flex-grow=0 flex-shrink=1 flex-basis=232 min-width=112 max-width=280 height=30 box-sizing="border-box" overflow="hidden" border-radius=8 border-width=1 border-style="solid" border-color=(t.active ? tabEdge : "transparent") background-color=(t.active ? tabFill : (hoverKey == t.key ? tabHoverFill : "transparent")) hover=tabHover(t.key) pointermove=tabMove(t.key) testId=`tabbox-${t.key}`:
-                          row id="tabbtn" role="tab" aria-selected=t.active aria-label=`${tabText(t)}${t.program != "" ? ` — ${t.program}` : ""}${t.status == "done" ? ", finished" : (t.status == "running" ? ", working" : (t.status == "blocked" ? ", needs you" : ""))}` press=showKey(t.key) pointerup=sideUp drop=tabDropped(t.id, t.pos) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" display="flex" align-items="center" gap=7 flex=1 min-width=0 box-sizing="border-box" height=28 padding="0 4px 0 9px" border-radius=8 cursor="default" testId=`tab-${t.key}`:
+                          row id="tabbtn" role="tab" aria-selected=t.active aria-label=`${tabText(t)}${t.program != "" ? ` — ${t.program}` : ""}${t.status == "done" ? ", finished" : (t.status == "running" ? ", working" : (t.status == "blocked" ? ", needs you" : ""))}` press=showKey(t.key) pointerup=sideUp contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" display="flex" align-items="center" gap=7 flex=1 min-width=0 box-sizing="border-box" height=28 padding="0 4px 0 9px" border-radius=8 cursor="default" testId=`tab-${t.key}`:
                             AgentGlyph(logo=t.logo, tint=t.logoTint, size=14)
                             text tabText(t) font-size=12.5
                               font-weight=(t.active ? 500 : 400)
@@ -4781,12 +4855,20 @@ component Regina:
                               text-align="left"
                               testId=`tab-title-${t.key}`
                             if t.status != "idle":
-                              TabStatus(
-                                status=t.status,
-                                agent=t.agent,
-                                size=12,
-                                tid=`tab-status-${t.key}`
-                              )
+                              if page.platform == "linux":
+                                TabStatusStatic(
+                                  status=t.status,
+                                  agent=t.agent,
+                                  size=12,
+                                  tid=`tab-status-${t.key}`
+                                )
+                              else:
+                                TabStatus(
+                                  status=t.status,
+                                  agent=t.agent,
+                                  size=12,
+                                  tid=`tab-status-${t.key}`
+                                )
                             if tgLive.includes(t.key):
                               image "symbol:share" color="AccentColor"
                                 width=11
@@ -4854,7 +4936,7 @@ component Regina:
                   row role="tablist" aria-label="Tabs" gap=4 align-items="center" height=44 width="100%" box-sizing="border-box":
                     for t in stripTabs key=t.key:
                       row id=`ptabat-${e.id}-${t.key}` align-items="center" flex-grow=0 flex-shrink=(t.active ? 0 : 1) flex-basis=(t.active ? 184 : 148) min-width=(t.active ? 184 : 104) max-width=(t.active ? 184 : 180) height=36 box-sizing="border-box" overflow="hidden" border-radius=9 border-width=1 border-style="solid" border-color=(t.active ? tabEdge : "transparent") background-color=(t.active ? tabFill : "transparent") testId=`tabbox-${t.key}`:
-                        row id="tabbtn" role="tab" aria-selected=t.active press=showKey(t.key) pointerup=sideUp drop=tabDropped(t.id, t.pos) contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" aria-label=`${tabText(t)}${t.program != "" ? ` — ${t.program}` : ""}${t.status == "done" ? ", finished" : (t.status == "running" ? ", working" : (t.status == "blocked" ? ", needs you" : ""))}` display="flex" align-items="center" gap=6 flex=1 min-width=0 height=36 box-sizing="border-box" padding=(t.active ? "0 2px 0 10px" : "0 10px") border-radius=9 cursor="default" testId=`tab-${t.key}`:
+                        row id="tabbtn" role="tab" aria-selected=t.active press=showKey(t.key) pointerup=sideUp contextmenu=aimTabItem(term.host, term.space, t.id, t.key, t.label, t.name, t.pos, t.canLeft, t.canRight) contextPopover="tab-menu" aria-label=`${tabText(t)}${t.program != "" ? ` — ${t.program}` : ""}${t.status == "done" ? ", finished" : (t.status == "running" ? ", working" : (t.status == "blocked" ? ", needs you" : ""))}` display="flex" align-items="center" gap=6 flex=1 min-width=0 height=36 box-sizing="border-box" padding=(t.active ? "0 2px 0 10px" : "0 10px") border-radius=9 cursor="default" testId=`tab-${t.key}`:
                           view display="flex" flex-shrink=0 testId=`tab-logo-${t.key}-${t.logo == "" ? "program.svg" : t.logo}`:
                             AgentGlyph(logo=t.logo, tint=t.logoTint, size=16)
                           text tabText(t) font-size=13
@@ -4869,12 +4951,20 @@ component Regina:
                             text-align="left"
                             testId=`tab-title-${t.key}`
                           if t.status != "idle":
-                            TabStatus(
-                              status=t.status,
-                              agent=t.agent,
-                              size=12,
-                              tid=`tab-status-${t.key}`
-                            )
+                            if page.platform == "linux":
+                              TabStatusStatic(
+                                status=t.status,
+                                agent=t.agent,
+                                size=12,
+                                tid=`tab-status-${t.key}`
+                              )
+                            else:
+                              TabStatus(
+                                status=t.status,
+                                agent=t.agent,
+                                size=12,
+                                tid=`tab-status-${t.key}`
+                              )
                           if tgLive.includes(t.key):
                             image "symbol:share" color="AccentColor"
                               width=12
@@ -4936,7 +5026,7 @@ component Regina:
                   testId="terminal-reconnecting-text"
             elif !term.exists && term.offline != "":
               column flex=1 align-items="center" justify-content="center" gap=8 padding=24 testId="terminal-offline-empty":
-                image "symbol:icon.offline" font-size=36 color=ui.muted
+                image "symbol:icon.offline" alt="" aria-hidden=true font-size=36 color=ui.muted
                 text "Not Connected" role="heading" font="-exact-headline" color=ui.fg
                 text term.offline role="status"
                   font="-exact-footnote"
@@ -5004,7 +5094,7 @@ component Regina:
                             bgOpacity=f.bgOpacity,
                             bgFit=f.bgFit
                           )
-                  if !paneLay.zoomed:
+                  if page.platform != "linux" && !paneLay.zoomed:
                     for d in paneLay.dividers key=d.id:
                       view position="absolute"
                         left=d.left
@@ -5021,19 +5111,34 @@ component Regina:
                     for fw in paneLay.floats key=fw.id:
                       if !fw.minimized && !fw.hidden:
                         column position="absolute" display="flex" box-sizing="border-box" overflow="hidden" border-radius=8 border-width=1 border-style="solid" border-color=(fw.panes.filter(p => p.key == termKey).length > 0 ? "AccentColor" : ui.border) background-color=ui.bg left=(floatId == fw.id && floatMode == "move" ? `calc(${fw.left} + ${floatDX}px)` : fw.left) top=(floatId == fw.id && floatMode == "move" ? `calc(${fw.top} + ${floatDY}px)` : fw.top) width=(floatId == fw.id && floatMode == "size" ? `calc(${fw.width} + ${floatDX}px)` : fw.width) height=(floatId == fw.id && floatMode == "size" ? `calc(${fw.height} + ${floatDY}px)` : fw.height) pointerdown=floatDown(fw.id) testId=`float-${fw.key}`:
-                          row gap=4 align-items="center" padding="0 4px 0 8px" height=26 flex-shrink=0 touch-action="none" pan=floatPan(fw.id, "move") panrelease=floatRelease(fw.id, "move") background-color=(fw.panes.filter(p => p.key == termKey).length > 0 ? ui.fill : "transparent") testId=`float-title-${fw.key}`:
-                            text fw.title font="-exact-caption1"
-                              font-weight=600
-                              color=ui.fg
-                              line-clamp=1
-                              flex=1
-                              min-width=0
-                            button press=floatRun("fminimize", fw.id) aria-label="Minimize Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-min-${fw.key}`:
-                              image "symbol:icon.chevron-down" color=ui.muted
-                            button press=floatRun("dock", fw.id) aria-label="Dock Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-dock-${fw.key}`:
-                              image "symbol:icon.updown" color=ui.muted
-                            button press=askCloseFloat(fw.id, fw.title) aria-label="Close Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-close-${fw.key}`:
-                              image "symbol:close" color=ui.muted
+                          if page.platform == "linux":
+                            row gap=4 align-items="center" padding="0 4px 0 8px" height=26 flex-shrink=0 background-color=(fw.panes.filter(p => p.key == termKey).length > 0 ? ui.fill : "transparent") testId=`float-title-${fw.key}`:
+                              text fw.title font="-exact-caption1"
+                                font-weight=600
+                                color=ui.fg
+                                line-clamp=1
+                                flex=1
+                                min-width=0
+                              button press=floatRun("fminimize", fw.id) aria-label="Minimize Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-min-${fw.key}`:
+                                image "symbol:icon.chevron-down" color=ui.muted
+                              button press=floatRun("dock", fw.id) aria-label="Dock Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-dock-${fw.key}`:
+                                image "symbol:icon.updown" color=ui.muted
+                              button press=askCloseFloat(fw.id, fw.title) aria-label="Close Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-close-${fw.key}`:
+                                image "symbol:close" color=ui.muted
+                          else:
+                            row gap=4 align-items="center" padding="0 4px 0 8px" height=26 flex-shrink=0 touch-action="none" pan=floatPan(fw.id, "move") panrelease=floatRelease(fw.id, "move") background-color=(fw.panes.filter(p => p.key == termKey).length > 0 ? ui.fill : "transparent") testId=`float-title-${fw.key}`:
+                              text fw.title font="-exact-caption1"
+                                font-weight=600
+                                color=ui.fg
+                                line-clamp=1
+                                flex=1
+                                min-width=0
+                              button press=floatRun("fminimize", fw.id) aria-label="Minimize Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-min-${fw.key}`:
+                                image "symbol:icon.chevron-down" color=ui.muted
+                              button press=floatRun("dock", fw.id) aria-label="Dock Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-dock-${fw.key}`:
+                                image "symbol:icon.updown" color=ui.muted
+                              button press=askCloseFloat(fw.id, fw.title) aria-label="Close Window" appearance="none" width=22 height=22 border-radius=11 flex-shrink=0 display="flex" align-items="center" justify-content="center" testId=`float-close-${fw.key}`:
+                                image "symbol:close" color=ui.muted
                           column flex=1 min-height=0 position="relative":
                             for p in fw.panes key=p.key:
                               column position="absolute" display="flex" box-sizing="border-box" left=p.left top=p.top width=p.width height=p.height border-width=(fw.panes.length > 1 ? 1 : 0) border-style="solid" border-color=(p.key == termKey ? "AccentColor" : ui.border) pointerdown=focusPane(p.key) testId=`pane-${p.key}`:
@@ -5077,26 +5182,28 @@ component Regina:
                                     bgOpacity=f.bgOpacity,
                                     bgFit=f.bgFit
                                   )
-                            for d in fw.dividers key=d.id:
-                              view position="absolute"
-                                left=d.left
-                                top=d.top
-                                width=d.width
-                                height=d.height
-                                touch-action="none"
-                                pan=dragDivider(d.container, d.index, d.vertical, d.extent * (d.vertical ? fw.w : fw.h))
-                                aria-label="Resize Panes"
-                                testId=`float-divider-${fw.key}-${d.index}`
-                          view position="absolute"
-                            right=0
-                            bottom=0
-                            width=16
-                            height=16
-                            touch-action="none"
-                            pan=floatPan(fw.id, "size")
-                            panrelease=floatRelease(fw.id, "size")
-                            aria-label="Resize Window"
-                            testId=`float-size-${fw.key}`
+                            if page.platform != "linux":
+                              for d in fw.dividers key=d.id:
+                                view position="absolute"
+                                  left=d.left
+                                  top=d.top
+                                  width=d.width
+                                  height=d.height
+                                  touch-action="none"
+                                  pan=dragDivider(d.container, d.index, d.vertical, d.extent * (d.vertical ? fw.w : fw.h))
+                                  aria-label="Resize Panes"
+                                  testId=`float-divider-${fw.key}-${d.index}`
+                          if page.platform != "linux":
+                            view position="absolute"
+                              right=0
+                              bottom=0
+                              width=16
+                              height=16
+                              touch-action="none"
+                              pan=floatPan(fw.id, "size")
+                              panrelease=floatRelease(fw.id, "size")
+                              aria-label="Resize Window"
+                              testId=`float-size-${fw.key}`
                   // Windows put away sit in a strip along the bottom of the area; one click brings it back on top.
                   if paneLay.floats.filter(f => f.minimized).length > 0:
                     row position="absolute" left=0 right=0 bottom=0 gap=6 padding="4px 8px" background-color=ui.raised testId="float-strip":
@@ -5110,42 +5217,47 @@ component Regina:
                   if paneDragging != "":
                     for p in paneLay.panes.filter(p => p.key != paneDragging) key=p.key:
                       view position="absolute" left=p.left top=p.top width=p.width height=p.height testId=`drop-zone-${p.key}`:
-                        view position="absolute"
-                          left=0
-                          top=0
-                          width="25%"
-                          height="100%"
-                          background-color="AccentColor"
-                          opacity=0.25
-                          drop=paneDropped(p.key, "left")
-                          testId=`drop-${p.key}-left`
-                        view position="absolute"
-                          right=0
-                          top=0
-                          width="25%"
-                          height="100%"
-                          background-color="AccentColor"
-                          opacity=0.25
-                          drop=paneDropped(p.key, "right")
-                          testId=`drop-${p.key}-right`
-                        view position="absolute"
-                          left="25%"
-                          top=0
-                          width="50%"
-                          height="25%"
-                          background-color="AccentColor"
-                          opacity=0.25
-                          drop=paneDropped(p.key, "top")
-                          testId=`drop-${p.key}-top`
-                        view position="absolute"
-                          left="25%"
-                          bottom=0
-                          width="50%"
-                          height="25%"
-                          background-color="AccentColor"
-                          opacity=0.25
-                          drop=paneDropped(p.key, "bottom")
-                          testId=`drop-${p.key}-bottom`
+                        if page.platform != "linux":
+                          view position="absolute"
+                            left=0
+                            top=0
+                            width="25%"
+                            height="100%"
+                            background-color="AccentColor"
+                            opacity=0.25
+                            drop=paneDropped(p.key, "left")
+                            dropAccept="x-exact/regina-drag"
+                            testId=`drop-${p.key}-left`
+                          view position="absolute"
+                            right=0
+                            top=0
+                            width="25%"
+                            height="100%"
+                            background-color="AccentColor"
+                            opacity=0.25
+                            drop=paneDropped(p.key, "right")
+                            dropAccept="x-exact/regina-drag"
+                            testId=`drop-${p.key}-right`
+                          view position="absolute"
+                            left="25%"
+                            top=0
+                            width="50%"
+                            height="25%"
+                            background-color="AccentColor"
+                            opacity=0.25
+                            drop=paneDropped(p.key, "top")
+                            dropAccept="x-exact/regina-drag"
+                            testId=`drop-${p.key}-top`
+                          view position="absolute"
+                            left="25%"
+                            bottom=0
+                            width="50%"
+                            height="25%"
+                            background-color="AccentColor"
+                            opacity=0.25
+                            drop=paneDropped(p.key, "bottom")
+                            dropAccept="x-exact/regina-drag"
+                            testId=`drop-${p.key}-bottom`
               else:
                 // One canvas per terminal: a new terminal's session attaches when its canvas reports its size, which a
                 // canvas does when it is made. A desktop click replaces the terminal route (#93), and a canvas kept
@@ -5186,7 +5298,7 @@ component Regina:
                       phone=(!desktop)
                     )
                   if !desktop && selBar:
-                    row role="group" aria-label="Selection" position="absolute" left=12 right=12 bottom=6 z-index=10 align-items="center" justify-content="center" gap=6 padding="4px 8px" border-radius=20 background-color=ui.raised border-width=1 border-style="solid" border-color=ui.border box-shadow="0 6px 20px rgba(0, 0, 0, 0.35)" testId="sel-bar":
+                    row role="group" aria-label="Selection" position="absolute" left=12 right=12 bottom=6 z-index=10 align-items="center" justify-content="center" gap=6 padding="4px 8px" border-radius=20 background-color=ui.raised border-width=1 border-style="solid" border-color=ui.border testId="sel-bar":
                       button press=selCopy retainFocus=true appearance="none" padding="6px 10px" border-radius=12 background-color="AccentColor" testId="sel-copy":
                         text "Copy" font="-exact-footnote" font-weight=600 color="ink.on-tile"
                       if selIsPath:
@@ -5244,32 +5356,59 @@ component Regina:
               // exists only to hold the soft keyboard, which Exact hands no raw
               // keys; data/src/terminal.rs, regina-terminal's field.rs).
               column position="relative" padding="0 12px 8px" padding-bottom="calc(8px + var(--exact-safe-area-inset-bottom))":
-                input id="term-input"
-                  value=field
-                  input=fieldEdited
-                  keydown=fieldKey
-                  submit=submitted
-                  paste=pasted
-                  aria-label="Terminal Input"
-                  autocapitalize="off"
-                  autocorrect="off"
-                  spellcheck=false
-                  autofocus=desktop
-                  enterkeyhint="send"
-                  disabled=(!term.connected)
-                  position="absolute"
-                  left=0
-                  bottom=0
-                  width=1
-                  height=1
-                  opacity=0
-                  caret-color="transparent"
-                  color="transparent"
-                  background-color="transparent"
-                  border-width=0
-                  padding=0
-                  font-size=1
-                  testId="terminal-input"
+                if page.platform == "android" || page.platform == "linux":
+                  input id="term-input"
+                    value=field
+                    input=fieldEdited
+                    keydown=fieldKey
+                    submit=submitted
+                    aria-label="Terminal Input"
+                    autocapitalize="off"
+                    autocorrect="off"
+                    spellcheck=false
+                    autofocus=desktop
+                    enterkeyhint="send"
+                    disabled=(!term.connected)
+                    position="absolute"
+                    left=0
+                    bottom=0
+                    width=1
+                    height=1
+                    opacity=0
+                    caret-color="transparent"
+                    color="transparent"
+                    background-color="transparent"
+                    border-width=0
+                    padding=0
+                    font-size=1
+                    testId="terminal-input"
+                else:
+                  input id="term-input"
+                    value=field
+                    input=fieldEdited
+                    keydown=fieldKey
+                    submit=submitted
+                    paste=pasted
+                    aria-label="Terminal Input"
+                    autocapitalize="off"
+                    autocorrect="off"
+                    spellcheck=false
+                    autofocus=desktop
+                    enterkeyhint="send"
+                    disabled=(!term.connected)
+                    position="absolute"
+                    left=0
+                    bottom=0
+                    width=1
+                    height=1
+                    opacity=0
+                    caret-color="transparent"
+                    color="transparent"
+                    background-color="transparent"
+                    border-width=0
+                    padding=0
+                    font-size=1
+                    testId="terminal-input"
                 if canSend:
                   input type="file" multiple
                     id="send-photo"
@@ -5296,7 +5435,7 @@ component Regina:
                       for k in accessoryKeys key=k:
                         if keySymbol(k) != "":
                           button press=key(k) retainFocus=true aria-label=keyLabel(k) appearance="none" padding="6px 10px" border-radius=12 testId=`key-${k}`:
-                            image keySymbol(k) color=ui.fg
+                            image (k == "left" ? "symbol:icon.key-left" : k == "right" ? "symbol:icon.key-right" : k == "up" ? "symbol:icon.key-up" : "symbol:icon.key-down") color=ui.fg
                         else:
                           // A latched modifier is filled; Shift locked (a second tap) is also underlined and says so.
                           button press=key(k) retainFocus=true aria-label=(k == "shift" && shiftLocked ? "Shift (Locked)" : keyLabel(k)) aria-pressed=latchedKeys.includes(k) appearance="none" padding="6px 10px" border-radius=12 background-color=(latchedKeys.includes(k) ? "AccentColor" : "transparent") testId=`key-${k}`:
@@ -5308,7 +5447,7 @@ component Regina:
                         image "symbol:add" color=ui.fg
             if desktop && previewKey != "" && previewKey == hoverKey && tabPic.tiles.length > 0:
               // The hover card: the tab's picture, its title and where it is, and (the header's old line) its space, machine and host.
-              column position="absolute" top=44 left=max(8, previewX - (lay.sidebarShown && winW >= 900 ? sidePx : 0)) width=300 gap=4 padding=8 border-radius=12 border-width=1 border-style="solid" border-color=ui.border background-color=ui.raised box-shadow="0 12px 32px rgba(0, 0, 0, 0.35)" z-index=20 testId="tab-preview":
+              column position="absolute" top=44 left=max(8, previewX - (lay.sidebarShown && winW >= 900 ? sidePx : 0)) width=300 gap=4 padding=8 border-radius=12 border-width=1 border-style="solid" border-color=ui.border background-color=ui.raised z-index=20 testId="tab-preview":
                 view position="relative" width="100%" height=160 overflow="hidden" border-radius=6 margin-bottom=2:
                   TabPicture(tab=tabPic, height=160)
                 for t in stripTabs.filter(t => t.key == previewKey) key=t.key:
@@ -5324,7 +5463,7 @@ component Regina:
                   line-clamp=1
                   testId="terminal-workspace"
         if e.name == "overview":
-          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area-ignore="container top" position="absolute" inset=0 display="flex" flex-direction="column" background-color=ui.bg testId="route-overview":
+          column navigationKey=`${e.id}` navigationBar="none" -exact-safe-area-ignore="container top" position="absolute" inset=0 display="flex" flex-direction="column" background-color=ui.bg testId="route-overview":
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))":
               button id="back" press=back aria-label="Close Overview" appearance="none" width=36 height=36 border-radius=18 background-color=ui.fill display="flex" align-items="center" justify-content="center" testId="overview-close":
                 image "symbol:close" color=ui.fg
@@ -5373,7 +5512,7 @@ component Regina:
                                 flex-shrink=0
                                 testId=`ov-settled-${t.key}`
         if e.name == "switcher":
-          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg testId="route-switcher":
+          column navigationKey=`${e.id}` navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=(ui.scheme == "light" ? "light" : "dark") background-color=ui.bg testId="route-switcher":
             header display="flex" align-items="center" gap=10 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))":
               button id="back" press=back aria-label="Close" appearance="none" width=36 height=36 border-radius=18 background-color=ui.fill display="flex" align-items="center" justify-content="center" testId="switcher-close":
                 image "symbol:close" color=ui.fg
@@ -5446,7 +5585,7 @@ component Regina:
                       testId=`page-${n}`
         if e.name == "blocks":
           // Custom Blocks (docs/blocks.md): external TypeScript and Lua block plugins rendered in TUI or GUI paradigm.
-          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg testId="route-blocks":
+          column navigationKey=`${e.id}` navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=(ui.scheme == "light" ? "light" : "dark") background-color=ui.bg testId="route-blocks":
             header display="flex" align-items="center" gap=8 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))" border-bottom-width=1 border-bottom-style="solid" border-bottom-color=ui.border:
               button press=closeBlocks aria-label="Close Blocks" appearance="none" width=36 height=36 border-radius=18 background-color=ui.fill display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="blocks-close":
                 image "symbol:back" color=ui.fg
@@ -5618,7 +5757,7 @@ component Regina:
           // The file browser (docs/file-manager.md): the folders and files of the machine the terminal runs on, as its
           // core's user sees them. Back closes the viewer, else goes up a folder; Close leaves. A long press on an entry
           // offers Copy Path, Open and Share. Nothing here is typed: every path is one the core gave.
-          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=ui.scheme background-color=ui.bg testId="route-files":
+          column navigationKey=`${e.id}` navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme=(ui.scheme == "light" ? "light" : "dark") background-color=ui.bg testId="route-files":
             header display="flex" align-items="center" gap=8 padding="8px 12px" padding-top="calc(8px + var(--exact-safe-area-inset-top))":
               button id="back" press=filesBack aria-label=(filesView != "" ? "Back to the Folder" : (filesDir != "/" ? "Up One Folder" : "Close Files")) appearance="none" width=44 height=44 border-radius=22 background-color=ui.fill display="flex" align-items="center" justify-content="center" flex-shrink=0 testId="files-back":
                 image "symbol:back" color=ui.fg
@@ -5646,7 +5785,7 @@ component Regina:
                           width=10
                           height=10
                           aria-hidden=true
-                      button press=filesGo(c.path) aria-label=`Go to ${c.name}` aria-current=(c.path == fl.dir) appearance="none" min-height=32 padding="4px 8px" border-radius=8 background-color=(c.path == fl.dir ? ui.fill : "transparent") testId=`files-crumb-${c.path}`:
+                      button press=filesGo(c.path) aria-label=`Go to ${c.name}` appearance="none" min-height=32 padding="4px 8px" border-radius=8 background-color=(c.path == fl.dir ? ui.fill : "transparent") testId=`files-crumb-${c.path}`:
                         text c.name font="-exact-subheadline"
                           font-weight=(c.path == fl.dir ? 600 : 400)
                           color=(c.path == fl.dir ? ui.fg : ui.muted)
@@ -5660,32 +5799,71 @@ component Regina:
                   )
                   button press=filesRefresh buttonStyle="bordered" testId="files-retry":
                     text "Try Again"
+              elif page.platform == "linux":
+                list id="files-list" virtualized=true listStyle="none" reachend=filesMore estimated-item-height=60 flex=1 min-height=0 testId="files-list":
+                  for f in fl.entries key=f.key:
+                    row contextmenu=filesAimAt(f.path, f.dir, f.file) contextPopover="files-menu" width="100%":
+                      button press=filesTap(f.path, f.dir, f.file) aria-label=`${f.name}, ${f.detail}` appearance="none" display="flex" align-items="center" gap=12 width="100%" min-height=60 padding="8px 16px" box-sizing="border-box" background-color=(f.name == filesSel ? ui.fill : "transparent") testId=`files-row-${f.name}`:
+                        image f.icon color=(f.dir ? "AccentColor" : ui.muted)
+                          width=24
+                          height=24
+                          flex-shrink=0
+                          aria-hidden=true
+                        column flex=1 min-width=0 gap=2:
+                          text f.name color=(f.lossy ? ui.muted : ui.fg)
+                            font-weight=(f.name == filesSel ? 600 : 400)
+                            line-clamp=1
+                            text-align="left"
+                            testId=`files-name-${f.name}`
+                          text f.detail font="-exact-caption1"
+                            color=ui.muted
+                            line-clamp=1
+                            text-align="left"
+                            testId=`files-detail-${f.name}`
+                        if f.dir:
+                          image "symbol:forward-chevron" color=ui.faint
+                            width=12
+                            height=12
+                            flex-shrink=0
+                            aria-hidden=true
+                if fl.loading || !fl.ready || fl.note != "":
+                  column align-items="center" padding="12px 16px" padding-bottom="calc(16px + var(--exact-safe-area-inset-bottom))":
+                    if fl.loading || !fl.ready:
+                      text "Loading…" role="status"
+                        font="-exact-footnote"
+                        color=ui.muted
+                        testId="files-loading"
+                    elif fl.note != "":
+                      text fl.note font="-exact-footnote"
+                        color=ui.muted
+                        testId="files-note"
               else:
                 list id="files-list" virtualized=true listStyle="none" refresh=filesRefresh refreshing=(fl.loading && filesPages == 1 && fl.ready) reachend=filesMore estimated-item-height=60 flex=1 min-height=0 testId="files-list":
                   for f in fl.entries key=f.key:
-                    button press=filesTap(f.path, f.dir, f.file) contextmenu=filesAimAt(f.path, f.dir, f.file) contextPopover="files-menu" aria-label=`${f.name}, ${f.detail}` aria-current=(f.name == filesSel) appearance="none" display="flex" align-items="center" gap=12 width="100%" min-height=60 padding="8px 16px" box-sizing="border-box" background-color=(f.name == filesSel ? ui.fill : "transparent") testId=`files-row-${f.name}`:
-                      image f.icon color=(f.dir ? "AccentColor" : ui.muted)
-                        width=24
-                        height=24
-                        flex-shrink=0
-                        aria-hidden=true
-                      column flex=1 min-width=0 gap=2:
-                        text f.name color=(f.lossy ? ui.muted : ui.fg)
-                          font-weight=(f.name == filesSel ? 600 : 400)
-                          line-clamp=1
-                          text-align="left"
-                          testId=`files-name-${f.name}`
-                        text f.detail font="-exact-caption1"
-                          color=ui.muted
-                          line-clamp=1
-                          text-align="left"
-                          testId=`files-detail-${f.name}`
-                      if f.dir:
-                        image "symbol:forward-chevron" color=ui.faint
-                          width=12
-                          height=12
+                    row contextmenu=filesAimAt(f.path, f.dir, f.file) contextPopover="files-menu" width="100%":
+                      button press=filesTap(f.path, f.dir, f.file) aria-label=`${f.name}, ${f.detail}` appearance="none" display="flex" align-items="center" gap=12 width="100%" min-height=60 padding="8px 16px" box-sizing="border-box" background-color=(f.name == filesSel ? ui.fill : "transparent") testId=`files-row-${f.name}`:
+                        image f.icon color=(f.dir ? "AccentColor" : ui.muted)
+                          width=24
+                          height=24
                           flex-shrink=0
                           aria-hidden=true
+                        column flex=1 min-width=0 gap=2:
+                          text f.name color=(f.lossy ? ui.muted : ui.fg)
+                            font-weight=(f.name == filesSel ? 600 : 400)
+                            line-clamp=1
+                            text-align="left"
+                            testId=`files-name-${f.name}`
+                          text f.detail font="-exact-caption1"
+                            color=ui.muted
+                            line-clamp=1
+                            text-align="left"
+                            testId=`files-detail-${f.name}`
+                        if f.dir:
+                          image "symbol:forward-chevron" color=ui.faint
+                            width=12
+                            height=12
+                            flex-shrink=0
+                            aria-hidden=true
                 if fl.loading || !fl.ready || fl.note != "":
                   column align-items="center" padding="12px 16px" padding-bottom="calc(16px + var(--exact-safe-area-inset-bottom))":
                     if fl.loading || !fl.ready:
@@ -5782,7 +5960,7 @@ component Regina:
                   text (desktop ? "Download" : "Share")
         if e.name == "media":
           // Embedded full-screen media viewer: pinch-to-zoom images and inline video playback, with Download and Open With.
-          column navigationKey=`${e.id}` navigationPresentation="fullscreen" navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color="#000000" testId="route-media":
+          column navigationKey=`${e.id}` navigationBar="none" -exact-safe-area-ignore="container top bottom" position="absolute" inset=0 display="flex" flex-direction="column" color-scheme="dark" background-color="#000000" testId="route-media":
             row gap=10 align-items="center" padding="8px 12px" background-color="#0b0b0f" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="#27272a" flex-shrink=0 testId="media-header":
               column flex=1 min-width=0 gap=1:
                 text (mediaPath != "" ? pathBase(mediaPath) : "Media") role="heading"
@@ -5823,23 +6001,30 @@ component Regina:
                   if mv.sizeText != "":
                     text mv.sizeText font="-exact-caption1" color="#71717a"
               else:
-                view flex=1 min-height=0 display="flex" align-items="center" justify-content="center" background-color="#000000" testId="media-video-box":
-                  video mediaVideoSrc id="media-video"
-                    width="100%"
-                    height="100%"
-                    object-fit="contain"
-                    autoplay=true
-                    playsinline=true
-                    controls=true
-                    preload="auto"
-                    error=mediaVideoError
-                    testId="media-video"
+                if page.platform == "linux":
+                  column flex=1 min-height=0 align-items="center" justify-content="center" padding=24 testId="media-video-fallback":
+                    EmptyState(
+                      symbol="symbol:photo",
+                      title=pathBase(mediaPath),
+                      message="Use Download or Open With to play this video."
+                    )
+                else:
+                  view flex=1 min-height=0 display="flex" align-items="center" justify-content="center" background-color="#000000" testId="media-video-box":
+                    video mediaVideoSrc id="media-video"
+                      width="100%"
+                      height="100%"
+                      object-fit="contain"
+                      autoplay=true
+                      playsinline=true
+                      controls=true
+                      error=mediaVideoError
+                      testId="media-video"
             else:
               if !mv.ready:
                 column flex=1 min-height=0 align-items="center" justify-content="center" testId="media-loading":
                   text "Loading…" role="status" font="-exact-footnote" color="#a1a1aa"
               elif mv.kind == "image":
-                scroll scroll-behavior="smooth" scroll=mediaScroll flex=1 min-height=0 background-color="#000000" testId="media-image-scroll":
+                scroll scroll=mediaScroll flex=1 min-height=0 background-color="#000000" testId="media-image-scroll":
                   image mv.image alt=mv.name
                     object-fit="contain"
                     width="100%"
@@ -5869,7 +6054,7 @@ component Regina:
           // Go to... on the phone (the desktop's Ctrl+K dialog as a sheet): every host's spaces, each a section of its
           // tabs with their status and agent, the active host first. Typing filters; a tap, or Return for the first
           // match, goes there; nothing matching makes a space of that name.
-          column navigationKey=`${e.id}` navigationPresentation="modal" navigationDetent="large" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-goto":
+          column navigationKey=`${e.id}` position="absolute" inset=0 display="flex" flex-direction="column" testId="route-goto":
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px":
               button id="back" press=back aria-label="Close" testId="goto-close":
                 image "symbol:close"
@@ -5896,7 +6081,7 @@ component Regina:
                       color=ui.muted
                       testId=`goto-space-${sp.key}`
                   for t in sp.tabs.filter(t => goMatches(sp, t, switchQ)) key=t.key:
-                    button press=gotoPick(sp.host, t.key) aria-label=`${goText(t)}, ${sp.name}${t.program != "" ? `, ${t.program}` : ""}${t.status == "done" ? ", finished" : (t.status == "blocked" ? ", needs you" : (t.status == "running" ? ", working" : ""))}` aria-current=t.active display="flex" align-items="center" gap=10 testId=`goto-row-${t.key}`:
+                    button press=gotoPick(sp.host, t.key) aria-label=`${goText(t)}, ${sp.name}${t.program != "" ? `, ${t.program}` : ""}${t.status == "done" ? ", finished" : (t.status == "blocked" ? ", needs you" : (t.status == "running" ? ", working" : ""))}` display="flex" align-items="center" gap=10 testId=`goto-row-${t.key}`:
                       SessionIcon(icon=t.icon, tile=t.tile, size=28)
                       column flex=1 min-width=0 gap=1:
                         text goText(t) font-weight=(t.active ? 600 : 400)
@@ -5921,7 +6106,10 @@ component Regina:
                           color=amberInk
                           flex-shrink=0
                           testId=`goto-blocked-${t.key}`
-                      TabStatus(status=t.status, agent=t.agent, size=12, tid=`goto-status-${t.key}`)
+                      if page.platform == "linux":
+                        TabStatusStatic(status=t.status, agent=t.agent, size=12, tid=`goto-status-${t.key}`)
+                      else:
+                        TabStatus(status=t.status, agent=t.agent, size=12, tid=`goto-status-${t.key}`)
               if goRows.length == 0:
                 section:
                   if switchQ != "" && home.hosts.length > 0:
@@ -5932,7 +6120,7 @@ component Regina:
                     row testId="switcher-empty":
                       text (switchQ == "" ? "No tabs yet" : "No matching tabs") color=ui.muted
         if e.name == "connect":
-          column navigationKey=`${e.id}` navigationPresentation="modal" navigationDetent="fit-content" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-connect":
+          column navigationKey=`${e.id}` position="absolute" inset=0 display="flex" flex-direction="column" testId="route-connect":
             column gap=12 padding="8px 16px 16px" align-items="stretch" width="100%" max-width=560 align-self="center" testId="connect-sheet":
               if desktop:
                 row justify-content="flex-end":
@@ -5981,7 +6169,7 @@ component Regina:
                     button press=openPasted buttonStyle="filled" disabled=(!pasteOk) aria-label="Pair" testId="connect-link-pair":
                       text "Pair"
         if e.name == "manual":
-          column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="manual-form" position="absolute" inset=0 testId="route-manual":
+          column navigationKey=`${e.id}` navigationScroll="manual-form" position="absolute" inset=0 testId="route-manual":
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px":
               button id="back" press=back aria-label="Cancel" testId="manual-cancel":
                 image "symbol:close"
@@ -6056,7 +6244,7 @@ component Regina:
                       input=editFingerprint
                       placeholder="Certificate fingerprint (SHA-256)"
                       aria-label="Certificate Fingerprint"
-                      rows=2
+                      min-height=48
                       autocapitalize="off"
                       autocorrect="off"
                       spellcheck=false
@@ -6073,7 +6261,7 @@ component Regina:
                   row:
                     text reply(paired) color=ui.danger testId="manual-error"
         if e.name == "scan":
-          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-scan":
+          column navigationKey=`${e.id}` position="absolute" inset=0 display="flex" flex-direction="column" testId="route-scan":
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px":
               button id="back" press=endScan aria-label="Cancel" testId="scan-cancel":
                 image "symbol:close"
@@ -6091,22 +6279,20 @@ component Regina:
                   button press=openManual buttonStyle="filled" testId="scan-manual":
                     text "Set Up Manually"
             elif scanPayload == "":
-              barcode-scanner active=(scanPayload == "")
-                facing="environment"
-                formats=["qr_code"]
-                detect=onBarcodeDetect
-                unavailable=onBarcodeUnavailable
-                aria-label="Viewfinder"
-                flex=1
-                min-height=0
-                margin=16
-                border-radius=16
-                overflow="hidden"
-                testId="scan-viewfinder"
-              text "Point the camera at the code `rgn pair` shows on the host." text-align="center"
-                padding=16
-                color=ui.muted
-                testId="scan-hint"
+              if page.platform == "ios" || page.platform == "macos" || page.platform == "android" || page.platform == "web":
+                QrScanner(
+                  active=(scanPayload == ""),
+                  onDetect=onBarcodeDetect,
+                  onUnavailable=onBarcodeUnavailable
+                )
+              else:
+                EmptyState(
+                  symbol="symbol:camera",
+                  title="No Camera Scanner",
+                  message="This device can't scan codes. Set the host up manually instead."
+                ):
+                  button press=openManual buttonStyle="filled" testId="scan-manual":
+                    text "Set Up Manually"
             else:
               PairingSummary(
                 p=scannedPairing,
@@ -6117,7 +6303,7 @@ component Regina:
                 prefix="scan"
               )
         if e.name == "pair":
-          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-pair":
+          column navigationKey=`${e.id}` position="absolute" inset=0 display="flex" flex-direction="column" testId="route-pair":
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px":
               button id="back" press=back aria-label="Cancel" testId="pair-cancel":
                 image "symbol:close"
@@ -6131,7 +6317,7 @@ component Regina:
               prefix="link"
             )
         if e.name == "palette":
-          column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="palette-list" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-palette":
+          column navigationKey=`${e.id}` navigationScroll="palette-list" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-palette":
             header display="flex" align-items="center" gap=8 padding="8px 16px":
               input type="search"
                 id="palette-input"
@@ -6160,7 +6346,7 @@ component Regina:
                     if c.keys != "":
                       text c.keys font="-exact-footnote" color=ui.muted testId=`cmd-keys-${c.id}`
         if e.name == "keys":
-          column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="keys-list" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-keys":
+          column navigationKey=`${e.id}` navigationScroll="keys-list" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-keys":
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px":
               text "Keyboard Shortcuts" role="heading"
               button id="back" press=back aria-label="Close" testId="keys-close":
@@ -6193,7 +6379,7 @@ component Regina:
                   footer:
                     text keysState.problem color=ui.danger testId="keys-problem"
         if e.name == "settings":
-          column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="settings-list" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-settings":
+          column navigationKey=`${e.id}` navigationScroll="settings-list" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-settings":
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px":
               text "Settings" role="heading"
               button id="back" press=back aria-label="Close" testId="settings-close":
@@ -6639,7 +6825,7 @@ component Regina:
                         input=tgEditRedact
                         placeholder="More patterns to redact, one per line (regular expressions)"
                         aria-label="More Patterns to Redact"
-                        rows=3
+                        min-height=64
                         autocapitalize="off"
                         autocorrect="off"
                         spellcheck=false
@@ -6842,10 +7028,8 @@ component Regina:
               if e.params.page == "themes":
                 section:
                   row padding=0:
-                    TerminalCanvas(
+                    TerminalPreview(
                       terminalKey="preview",
-                      frame="",
-                      onMessage=onCanvas,
                       lines=preview.lines,
                       background=preview.background,
                       foreground=preview.foreground,
@@ -6855,25 +7039,7 @@ component Regina:
                       fontFamily=fontFamily,
                       fontSize=11,
                       lineHeight=lineHeight,
-                      cursorShape=cursorShape,
-                      cursorBlink=false,
-                      echoPrediction=false,
-                      predictionUnderline=false,
-                      scrollbackLines=0,
-                      bellHaptic=false,
-                      programMouse=false,
-                      padding=4,
-                      paddingY=4,
-                      cellWidth=1,
-                      scrollbar=false,
-                      scrollSpeed=1,
-                      viewFont=0,
-                      ligatures=fontLigatures,
-                      bgImage="",
-                      bgOpacity=0,
-                      bgFit="",
-                      tapLinks=false,
-                      phone=false
+                      cursorShape=cursorShape
                     )
                 // The shown theme's background image, behind the text of every terminal drawn in that theme.
                 section testId="theme-bg":
@@ -7603,20 +7769,19 @@ component Regina:
                   section:
                     footer:
                       text "A Demo Mode host: turn Demo Mode off in Developer to hide it."
-      if desktop:
+      if page.platform != "android" && desktop:
         // Go to... (Ctrl+K, the tab strip's search): every tab of every space, grouped by space, filtered as typed.
         // A modal dialog under the tab strip: the app under it is inert, so typing reaches its field.
         dialog id="goto" aria-label="Go to" close=gotoClosed testId="goto-dialog" position="absolute" inset=0 width="100%" height="100%" max-width="100%" max-height="100%" margin=0 box-sizing="border-box" padding="48px 24px 24px" border-width=0 background-color="transparent" display="flex" flex-direction="column" align-items="center":
           // A click beside the card closes it (the dialog is the whole window so the card can sit under the tab strip).
           button press=closeSwitcherMenu
             aria-label="Close Go to"
-            tabindex=-1
             appearance="none"
             position="absolute"
             inset=0
             background-color="transparent"
             testId="goto-backdrop"
-          column position="relative" display="flex" flex-direction="column" gap=10 box-sizing="border-box" width=700 max-width="100%" max-height="100%" padding="16px 14px 10px" border-radius=12 border-width=1 border-style="solid" border-color=gotoEdge background-color=gotoBg color=ui.fg box-shadow="0 18px 48px rgba(0, 0, 0, 0.45)" testId="goto-card":
+          column position="relative" display="flex" flex-direction="column" gap=10 box-sizing="border-box" width=700 max-width="100%" max-height="100%" padding="16px 14px 10px" border-radius=12 border-width=1 border-style="solid" border-color=gotoEdge background-color=gotoBg color=ui.fg testId="goto-card":
             row align-items="center" gap=8 padding="0 6px":
               text "Go to…" role="heading"
                 aria-level=2
@@ -7645,7 +7810,6 @@ component Regina:
                 height=36
                 font-size=13.5
                 border-width=0
-                outline="none"
                 background-color="transparent"
                 color=ui.fg
                 testId="switcher-input"
@@ -7662,7 +7826,10 @@ component Regina:
                       line-clamp=1
                   for t in sp.tabs.filter(t => goMatches(sp, t, switchQ)) key=t.key:
                     button id=`gotoat-${t.key}` press=gotoPick(sp.host, t.key) hover=gotoHover(goKeys.indexOf(t.key)) appearance="none" box-sizing="border-box" display="flex" align-items="center" gap=10 width="100%" height=34 padding="0 10px 0 12px" border-radius=8 flex-shrink=0 background-color=(goKeys.indexOf(t.key) == goSelIdx ? gotoSel : "transparent") aria-selected=(goKeys.indexOf(t.key) == goSelIdx) aria-label=`${goText(t)}, ${sp.name}${t.program != "" ? `, ${t.program}` : ""}${t.status == "done" ? ", finished" : ""}${bindKey(goBinds, "tab.select", goKeys.indexOf(t.key) + 1) != "" ? `, ${bindKey(goBinds, "tab.select", goKeys.indexOf(t.key) + 1)}` : ""}` testId=`goto-row-${t.key}`:
-                      TabStatus(status=t.status, agent=t.agent, size=10, tid=`goto-status-${t.key}`)
+                      if page.platform == "linux":
+                        TabStatusStatic(status=t.status, agent=t.agent, size=10, tid=`goto-status-${t.key}`)
+                      else:
+                        TabStatus(status=t.status, agent=t.agent, size=10, tid=`goto-status-${t.key}`)
                       // The sidebar's words for it: its title, then what it is doing (grey, the first to give way).
                       text goText(t) font-size=13
                         font-weight=(t.active ? 600 : 400)
@@ -7734,20 +7901,19 @@ component Regina:
                     color=ui.faint
                     padding="10px 12px"
                     testId="switcher-empty"
-      if desktop:
+      if page.platform != "android" && desktop:
         // The theme picker of a tab, a space or a host (their menus, Host Settings): Settings > Themes' list
         // (ThemeSection) with a filter and a preview, in a modal dialog as Go to... is. Default takes the scope's
         // own theme away, so it falls back to the space's, the host's or the app's.
         dialog id="theme-pick" aria-label=`Theme for ${scopeWords(pickKind)}` close=themePickClosed testId="theme-pick-dialog" position="absolute" inset=0 width="100%" height="100%" max-width="100%" max-height="100%" margin=0 box-sizing="border-box" padding="48px 24px 24px" border-width=0 background-color="transparent" display="flex" flex-direction="column" align-items="center":
           button press=closeThemePick
             aria-label="Close Theme Picker"
-            tabindex=-1
             appearance="none"
             position="absolute"
             inset=0
             background-color="transparent"
             testId="theme-pick-backdrop"
-          column position="relative" display="flex" flex-direction="column" gap=10 box-sizing="border-box" width=560 max-width="100%" max-height="100%" padding="16px 14px 10px" border-radius=12 border-width=1 border-style="solid" border-color=gotoEdge background-color=gotoBg color=ui.fg box-shadow="0 18px 48px rgba(0, 0, 0, 0.45)" testId="theme-pick-card":
+          column position="relative" display="flex" flex-direction="column" gap=10 box-sizing="border-box" width=560 max-width="100%" max-height="100%" padding="16px 14px 10px" border-radius=12 border-width=1 border-style="solid" border-color=gotoEdge background-color=gotoBg color=ui.fg testId="theme-pick-card":
             row align-items="center" gap=8 padding="0 6px":
               column flex=1 min-width=0 gap=1:
                 text `Theme for ${scopeWords(pickKind)}` role="heading"
@@ -7776,15 +7942,12 @@ component Regina:
                 height=36
                 font-size=13.5
                 border-width=0
-                outline="none"
                 background-color="transparent"
                 color=ui.fg
                 testId="theme-pick-input"
             row padding=0 flex-shrink=0 border-radius=8 overflow="hidden" testId="theme-pick-preview":
-              TerminalCanvas(
+              TerminalPreview(
                 terminalKey="pick-preview",
-                frame="",
-                onMessage=onCanvas,
                 lines=pickPreview.lines,
                 background=pickPreview.background,
                 foreground=pickPreview.foreground,
@@ -7794,25 +7957,7 @@ component Regina:
                 fontFamily=fontFamily,
                 fontSize=10,
                 lineHeight=lineHeight,
-                cursorShape=cursorShape,
-                cursorBlink=false,
-                echoPrediction=false,
-                predictionUnderline=false,
-                scrollbackLines=0,
-                bellHaptic=false,
-                programMouse=false,
-                padding=4,
-                paddingY=4,
-                cellWidth=1,
-                scrollbar=false,
-                scrollSpeed=1,
-                viewFont=0,
-                ligatures=fontLigatures,
-                bgImage="",
-                bgOpacity=0,
-                bgFit="",
-                tapLinks=false,
-                phone=false
+                cursorShape=cursorShape
               )
             list id="theme-pick-list" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0 max-height=360 testId="theme-pick-list":
               if themeQ == "":
@@ -7877,30 +8022,17 @@ component Regina:
             image "symbol:close" color=ui.muted width=12 height=12
 
       // ---- menus ----
-      column id="host-menu" popover="auto" role="menu" aria-label="Hosts":
-        for h in home.hosts key=h.id:
-          button role="menuitemradio" aria-checked=h.active press=chooseHost(h.id) popovertarget="host-menu" popovertargetaction="hide" testId=`menu-host-${h.id}`:
-            text h.name
-            text h.stateLabel
-        hr
-        button press=openConnect popovertarget="host-menu" popovertargetaction="hide" testId="menu-pair":
+      column id="desk-home-menu" popover="auto" role="menu":
+        button press=openConnect popovertarget="desk-home-menu" popovertargetaction="hide" testId="menu-connect":
           image "symbol:add"
           text "Connect to Remote Host"
-      column id="home-menu" popover="auto" role="menu":
-        if !desktop:
-          button press=openGoto popovertarget="home-menu" popovertargetaction="hide" disabled=(home.hosts.length == 0) testId="menu-goto":
-            image "symbol:search"
-            text "Go to…"
-        button press=openConnect popovertarget="home-menu" popovertargetaction="hide" testId="menu-connect":
-          image "symbol:add"
-          text "Connect to Remote Host"
-        button press=pullRefresh popovertarget="home-menu" popovertargetaction="hide" testId="menu-refresh":
+        button press=pullRefresh popovertarget="desk-home-menu" popovertargetaction="hide" testId="menu-refresh":
           image "symbol:refresh"
           text "Reconnect All"
-        button press=wsDo("space.new", home.activeHost, "", "", "") popovertarget="home-menu" popovertargetaction="hide" disabled=(home.hosts.length == 0) testId="menu-new-space":
+        button press=wsDo("space.new", home.activeHost, "", "", "") popovertarget="desk-home-menu" popovertargetaction="hide" disabled=(home.hosts.length == 0) testId="menu-new-space":
           image "symbol:add"
           text "New Space"
-        button press=openPage("hosts") popovertarget="home-menu" popovertargetaction="hide" testId="menu-hosts":
+        button press=openPage("hosts") popovertarget="desk-home-menu" popovertargetaction="hide" testId="menu-hosts":
           image "symbol:icon.host-desktop"
           text "Manage Hosts"
       column id="filter-menu" popover="auto" role="menu" aria-label="Filter":
@@ -7953,7 +8085,7 @@ component Regina:
         button press=askWsRename popovertarget="space-menu" popovertargetaction="hide" aria-keyshortcuts="Shift+F2" testId="smenu-rename":
           image "symbol:pencil"
           text "Rename" flex=1
-          if desktop:
+          if page.platform != "ios" && desktop:
             text "Shift+F2" font-size=11.5 color=ui.faint
         // 0.1.27's worktree items: `git worktree` on the space's machine (machine.exec), in a dialog.
         if desktop:
@@ -8023,64 +8155,65 @@ component Regina:
             image "symbol:icon.key-up"
             text t.label
       // The terminal's context menu (a secondary click): what is under the pointer first, then the pane.
-      column id="term-ctx" popover="auto" role="menu" aria-label="Terminal":
-        // A file path the terminal's core confirmed (its absolute path) opens in the file manager (docs/file-links.md).
-        if tf.ctxLink.startsWith("/"):
-          // The app's own file browser (docs/file-manager.md); a phone has no file manager to open it in.
-          button press=browseContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-browse-path":
-            image "symbol:icon.folder"
-            text "Browse Files"
-          if fileManagerHere:
-            button press=openContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-open-path":
+      if page.platform != "ios" && page.platform != "android":
+        column id="term-ctx" popover="auto" role="menu" aria-label="Terminal":
+          // A file path the terminal's core confirmed (its absolute path) opens in the file manager (docs/file-links.md).
+          if tf.ctxLink.startsWith("/"):
+            // The app's own file browser (docs/file-manager.md); a phone has no file manager to open it in.
+            button press=browseContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-browse-path":
+              image "symbol:icon.folder"
+              text "Browse Files"
+            if fileManagerHere:
+              button press=openContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-open-path":
+                image "symbol:open-app"
+                text "Open in File Manager"
+            button press=copyContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-copy-path":
+              image "symbol:copy"
+              text "Copy Path"
+            hr
+          elif tf.ctxLink != "":
+            button press=openContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-open-link":
               image "symbol:open-app"
-              text "Open in File Manager"
-          button press=copyContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-copy-path":
-            image "symbol:copy"
-            text "Copy Path"
-          hr
-        elif tf.ctxLink != "":
-          button press=openContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-open-link":
-            image "symbol:open-app"
-            text "Open Link"
-          button press=copyContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-copy-link":
-            image "symbol:copy"
-            text "Copy Link"
-          hr
-        if tf.selection != "":
-          button press=copySelection popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-copy":
-            image "symbol:copy"
-            text "Copy"
-        button press=pasteClipboard popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-paste":
-          image "symbol:add"
-          text "Paste"
-        if canSend:
-          button press=pasteImage popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-paste-image":
-            image "symbol:camera"
-            text "Paste Image"
-        button press=runCommand("terminal.select_all", "") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-select-all":
-          image "symbol:list"
-          text "Select All"
-        button press=runCommand("terminal.search", "") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-find":
-          image "symbol:search"
-          text "Find…"
-        if desktop:
-          hr
-          button press=paneRun("split", "right") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-split-right":
-            image "symbol:icon.key-right"
-            text "Split Right"
-          button press=paneRun("split", "down") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-split-down":
-            image "symbol:icon.key-down"
-            text "Split Down"
-          if split:
-            button press=paneRun("zoom", "") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-zoom":
-              image "symbol:icon.updown"
-              text (paneLay.zoomed ? "Show All Panes" : "Zoom Pane")
-            button press=runCommand("pane.rename", "") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-rename-pane":
-              image "symbol:pencil"
-              text "Rename Pane"
-          button press=askClose(termKey, term.title) destructive=true popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-close":
-            image "symbol:close"
-            text (split ? "Close Pane" : "Close Session")
+              text "Open Link"
+            button press=copyContextLink popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-copy-link":
+              image "symbol:copy"
+              text "Copy Link"
+            hr
+          if tf.selection != "":
+            button press=copySelection popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-copy":
+              image "symbol:copy"
+              text "Copy"
+          button press=pasteClipboard popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-paste":
+            image "symbol:add"
+            text "Paste"
+          if canSend:
+            button press=pasteImage popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-paste-image":
+              image "symbol:camera"
+              text "Paste Image"
+          button press=runCommand("terminal.select_all", "") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-select-all":
+            image "symbol:list"
+            text "Select All"
+          button press=runCommand("terminal.search", "") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-find":
+            image "symbol:search"
+            text "Find…"
+          if desktop:
+            hr
+            button press=paneRun("split", "right") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-split-right":
+              image "symbol:icon.key-right"
+              text "Split Right"
+            button press=paneRun("split", "down") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-split-down":
+              image "symbol:icon.key-down"
+              text "Split Down"
+            if split:
+              button press=paneRun("zoom", "") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-zoom":
+                image "symbol:icon.updown"
+                text (paneLay.zoomed ? "Show All Panes" : "Zoom Pane")
+              button press=runCommand("pane.rename", "") popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-rename-pane":
+                image "symbol:pencil"
+                text "Rename Pane"
+            button press=askClose(termKey, term.title) destructive=true popovertarget="term-ctx" popovertargetaction="hide" testId="ctx-close":
+              image "symbol:close"
+              text (split ? "Close Pane" : "Close Session")
       column id="pane-menu" popover="auto" role="menu" aria-label="Pane":
         button press=askPaneRename popovertarget="pane-menu" popovertargetaction="hide" testId="pmenu-rename":
           image "symbol:pencil"
@@ -8489,7 +8622,7 @@ component Regina:
             for id in capIds key=id:
               button press=pickKey(id) appearance="none" padding="4px 10px" border-radius=6 border=(capEntry == id && !capClear ? "2px solid AccentColor" : "1px solid -exact-separator") aria-pressed=(capEntry == id) testId=`sc-edit-key-${id}`:
                 text keyAtId(capRowRows, id) font="-exact-footnote"
-            button press=pickKey("") appearance="none" padding="4px 10px" border-radius=6 border=(capEntry == "" && !capClear ? "2px solid AccentColor" : "1px dashed -exact-separator") aria-pressed=(capEntry == "") testId="sc-edit-new":
+            button press=pickKey("") appearance="none" padding="4px 10px" border-radius=6 border=(capEntry == "" && !capClear ? "2px solid AccentColor" : "1px solid -exact-separator") aria-pressed=(capEntry == "") testId="sc-edit-new":
               text "New key" font="-exact-footnote"
         column gap=4:
           text (capEntry == "" ? "New shortcut" : "Replace the selected key") font="-exact-footnote"
@@ -8625,14 +8758,54 @@ component TabStatus:
   view:
     view width=(size + 2) height=(size + 2) display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`${tid}-${status}`:
       if status == "running":
-        image "assets/icons/spinner.svg" alt=""
+        image "symbol:icon.spinner" alt=""
           aria-label="Working"
           color="light-dark(#9a6700, #e5c07b)"
-          -exact-tint-color="light-dark(#9a6700, #e5c07b)"
           width=size
           height=size
           object-fit="contain"
           animation="workingSpin 900ms steps(9) infinite"
+      elif status == "blocked":
+        view width=6
+          height=6
+          border-radius=3
+          background-color="light-dark(#b45309, #f59e0b)"
+          aria-label="Blocked"
+      elif status == "done":
+        view width=6
+          height=6
+          border-radius=3
+          background-color="-exact-system-blue"
+          aria-label="Done"
+      elif agent:
+        view width=(size - 2)
+          height=(size - 2)
+          border-radius=size
+          box-sizing="border-box"
+          border-width=1.5
+          border-style="solid"
+          border-color=ui.faint
+          aria-label="Idle"
+      else:
+        view width=4 height=1.5 border-radius=1 background-color=ui.faint aria-label="Idle"
+
+component TabStatusStatic:
+  inject:
+    ui: AppColors
+  props:
+    status: string
+    agent: bool
+    size: number
+    tid: string
+  view:
+    view width=(size + 2) height=(size + 2) display="flex" align-items="center" justify-content="center" flex-shrink=0 testId=`${tid}-${status}`:
+      if status == "running":
+        image "symbol:icon.spinner" alt=""
+          aria-label="Working"
+          color="light-dark(#9a6700, #e5c07b)"
+          width=size
+          height=size
+          object-fit="contain"
       elif status == "blocked":
         view width=6
           height=6
@@ -8668,7 +8841,7 @@ component SessionIcon:
       // program table's orange creature) is drawn as it is.
       if icon.startsWith("symbol:"):
         image icon color="ink.on-tile" font-size=(size * 0.6)
-      else:
+      elif icon != "":
         image icon alt=""
           width=(size * 0.72)
           height=(size * 0.72)
@@ -8689,7 +8862,7 @@ component SettingsNavItem:
   action picked:
     onPick(page)
   view:
-    button press=picked appearance="none" display="flex" align-items="center" gap=10 padding="6px 8px" border-radius=8 width="100%" box-sizing="border-box" background-color=(current ? ui.fill : "transparent") aria-current=current testId=`settings-${page}`:
+    button press=picked appearance="none" display="flex" align-items="center" gap=10 padding="6px 8px" border-radius=8 width="100%" box-sizing="border-box" background-color=(current ? ui.fill : "transparent") testId=`settings-${page}`:
       SessionIcon(icon=icon, tile=tile, size=24)
       text label flex=1
         min-width=0
@@ -8710,7 +8883,7 @@ component SettingsTab:
   action picked:
     onPick(page)
   view:
-    button press=picked appearance="none" padding="5px 12px" border-radius=14 flex-shrink=0 background-color=(current ? ui.fill : "transparent") aria-current=current testId=`settings-${page}`:
+    button press=picked appearance="none" padding="5px 12px" border-radius=14 flex-shrink=0 background-color=(current ? ui.fill : "transparent") testId=`settings-${page}`:
       text label color=ui.fg font-weight=(current ? 600 : 400) line-clamp=1
 
 // A settings row: coloured icon, label, grey value, chevron.
@@ -8876,7 +9049,7 @@ component AgentGlyph:
     size: number
   view:
     if logo == "":
-      image "assets/icons/programs/program.svg" alt=""
+      image "symbol:icon.program" alt=""
         aria-hidden=true
         color=ui.muted
         -exact-tint-color=ui.muted
@@ -8923,3 +9096,34 @@ component KeyHint:
       flex-shrink=0
       font-variant-numeric="tabular-nums"
       testId=tid
+
+// Platform-gated QR code scanner (mounted only on iOS, macOS, Android, and Web).
+component QrScanner:
+  inject:
+    ui: AppColors
+  props:
+    active: bool
+    onDetect: action
+    onUnavailable: action
+  action handleDetect(barcode: DetectedBarcode):
+    onDetect(barcode.rawValue)
+  action handleUnavailable(refusal: ScannerRefusal):
+    onUnavailable(refusal.message)
+  view:
+    column flex=1 min-height=0:
+      barcode-scanner active=active
+        facing="environment"
+        formats=["qr_code"]
+        detect=handleDetect
+        unavailable=handleUnavailable
+        aria-label="Viewfinder"
+        flex=1
+        min-height=0
+        margin=16
+        border-radius=16
+        overflow="hidden"
+        testId="scan-viewfinder"
+      text "Point the camera at the code `rgn pair` shows on the host." text-align="center"
+        padding=16
+        color=ui.muted
+        testId="scan-hint"
