@@ -138,8 +138,6 @@ pub struct SessionRow {
     /// The icon of the project its folder is in, a `data:` URL ("": none, or not read): the
     /// desktop sidebar's folder groups draw it unless an agent runs there ([`crate::project_icons`]).
     pub project_icon: String,
-    /// True when this kept terminal currently has no saved resume command.
-    pub no_saved_resume: bool,
 }
 
 /// One host's machines, as its core last listed them, and the calls in flight.
@@ -2419,7 +2417,6 @@ impl AppCore {
             program: t.shown(),
             agent: t.is_agent(),
             project_icon: String::new(),
-            no_saved_resume: t.no_saved_resume(),
         }
     }
 
@@ -4432,5 +4429,40 @@ mod tests {
         app2.dialled.insert("fw".into());
         app2.wake_reconnecting();
         assert_eq!(*calls2.borrow(), 1);
+    }
+
+    #[test]
+    fn kept_terminal_without_saved_resume_does_not_render_no_saved_resume_in_ui_row() {
+        let a = demo_app();
+        let h = a.all_configs().into_iter().next().expect("demo host");
+        let t = crate::model::Terminal {
+            id: "kept-1".into(),
+            title: "Codex".into(),
+            custom_title: String::new(),
+            program: "codex".into(),
+            agent: "codex".into(),
+            argv: vec!["codex".into()],
+            cwd: "/home/dev/code/storefront".into(),
+            status: Status::Idle,
+            status_message: String::new(),
+            status_kind: String::new(),
+            activity: crate::model::Activity::default(),
+            turn: 0,
+            reported: true,
+            state_word: "idle".into(),
+            last_activity_ms: 1_000.0,
+            cols: 80,
+            rows: 24,
+            keep: true,
+            has_resume: false,
+        };
+        assert!(t.no_saved_resume());
+        let row = a.row(&h, "storefront", &t, 2_000.0);
+        for field in [&row.title, &row.cwd, &row.detail, &row.status_detail, &row.blocked_label] {
+            assert!(
+                !field.to_ascii_lowercase().contains("no saved resume"),
+                "unexpected 'No saved resume' label in UI row field: {field:?}"
+            );
+        }
     }
 }

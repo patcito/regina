@@ -484,6 +484,8 @@ if group contract; then
     # lightness. Only the canvases draw the terminal's own background.
     expect "no chrome is grounded in a scoped terminal theme (background-color=term.background)" 0 "^0$" -- bash -c \
       "grep -c 'background-color=term.background' '$ROOT/mobile/regina/app.contract'; true"
+    expect "app.contract does not render a 'No saved resume' label" 0 "^0$" -- bash -c \
+      "grep -icE 'no saved resume|noSavedResume|no-resume-' '$ROOT/mobile/regina/app.contract'; true"
     # Every dialog an action opens with showModal is presented by Android's
     # painted host only when it is an alert-shaped alertdialog (or a dialog
     # whose author painted its surface); a plain dialog is refused in the
