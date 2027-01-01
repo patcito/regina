@@ -494,7 +494,6 @@ fn section(w: WorkspaceSection, tree: &str) -> Section {
                 logo_tint: r.program.tint,
                 agent: r.agent,
                 project_icon: r.project_icon,
-                no_saved_resume: r.no_saved_resume,
             })
             .collect(),
     }

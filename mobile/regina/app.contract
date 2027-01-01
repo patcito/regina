@@ -99,8 +99,6 @@ shape Row
   // The icon of the project its folder is in (the core's `project.icon`, a `data:` URL; "" for none): the desktop
   // sidebar's folder groups draw it instead of the program glyph, unless an agent runs there.
   projectIcon: string
-  // True when a kept terminal currently has no saved resume command.
-  noSavedResume: bool
 
 shape Section
   key: string
@@ -4226,8 +4224,6 @@ component Regina
                                     AgentGlyph(logo=r.logo, tint=r.logoTint, size=13)
                                   text r.title font-size=12.5 font-weight=400 color=ui.fg line-clamp=1 flex-shrink=0 max-width="55%" testId=`title-${r.key}`
                                   text r.cwd font-size=11 color=ui.faint line-clamp=1 flex=1 min-width=0 testId=`cwd-${r.key}`
-                                  if r.noSavedResume
-                                    text "No saved resume" font-size=10 color=amberInk flex-shrink=0 testId=`no-resume-${r.key}`
                                   text r.ago font-size=10.5 color=ui.faint font-variant-numeric="tabular-nums" testId=`ago-${r.key}`
                 if agentRows.length > 0
                   column flex-shrink=0 height=`${floor(agentsShareNow * 1000) / 10}%` min-height=90 position="relative" border-top-width=1 border-top-style="solid" border-top-color=ui.border testId="agents-panel"
@@ -4275,8 +4271,6 @@ component Regina
                                     else if r.statusDetail != ""
                                       text r.statusDetail font-size=11.5 color=(r.status == "running" ? ui.fg : ui.muted) line-clamp=(r.status == "done" ? 2 : 1) testId=`agent-detail-${r.key}`
                                     text (r.workspace != "" ? (home.hosts.length > 1 ? `${r.workspace} · ${r.hostName}` : r.workspace) : r.hostName) font-size=(r.statusDetail != "" ? 10.5 : 11) color=ui.faint line-clamp=1 testId=`agent-sub-${r.key}`
-                                    if r.noSavedResume
-                                      text "No saved resume" font-size=10.5 color=amberInk line-clamp=1 testId=`agent-no-resume-${r.key}`
             else if phoneAgents
                 // The phone's agents, as the desktop's Agents panel groups them: Blocked (with what it waits for and
                 // the prompt itself), Working (its current activity), Done and Idle.
@@ -4303,8 +4297,6 @@ component Regina
                               else if r.statusDetail != ""
                                 text r.statusDetail font="-exact-footnote" color=ui.muted line-clamp=2 testId=`agent-detail-${r.key}`
                               text (r.workspace != "" ? (home.hosts.length > 1 ? `${r.workspace} · ${r.hostName}` : r.workspace) : r.hostName) font="-exact-caption1" color=ui.muted line-clamp=1 testId=`agent-sub-${r.key}`
-                              if r.noSavedResume
-                                text "No saved resume" font="-exact-caption1" color=amberInk line-clamp=1 testId=`agent-no-resume-${r.key}`
             else
                 list id="sessions" appearance="auto" listStyle="inset-grouped" background-color=ui.bg flex=1 min-height=0 refresh=pullRefresh refreshing=pending(refreshed) testId="sessions"
                   for h in home.hosts key=h.id
@@ -4352,8 +4344,6 @@ component Regina
                                     text r.cwd color=ui.muted line-clamp=1 min-width=0 testId=`cwd-${r.key}`
                                   if r.detail != ""
                                     text r.detail font="-exact-footnote" color=ui.muted line-clamp=1 testId=`detail-${r.key}`
-                                  if r.noSavedResume
-                                    text "No saved resume" font="-exact-caption1" color=amberInk line-clamp=1 testId=`no-resume-${r.key}`
                                 if r.chip != ""
                                   Badge(label=r.chip, tint=none)
                                 text r.ago font="-exact-caption1" color=ui.muted font-variant-numeric="tabular-nums" testId=`ago-${r.key}`
