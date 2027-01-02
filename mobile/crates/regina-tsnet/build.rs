@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_regina_tsnet)");
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=REGINA_TSNET_LIB_DIR");
     println!("cargo:rerun-if-env-changed=REGINA_TSNET_DISABLE");
 
@@ -37,20 +38,30 @@ fn main() {
 
     let archive = lib_dir.join("libregina_tsnet.a");
     let shared = lib_dir.join("libregina_tsnet.so");
-    println!("cargo:rerun-if-changed={}", archive.display());
-    println!("cargo:rerun-if-changed={}", shared.display());
 
-    let link_kind = if target_os == "android" && shared.is_file() {
+    // Emit rerun-if-changed ONLY for the single library file that actually exists
+    // and is linked. Never record absent .a/.so paths in Cargo's .d dep-info, or
+    // Exact's staleness checker treats the missing file as changed.
+    let (link_kind, linked_path) = if target_os == "android" && shared.is_file() {
         // Go only supports -buildmode=c-shared on GOOS=android (needed for Bionic TLS).
-        "dylib"
+        ("dylib", shared)
     } else if archive.is_file() {
-        "static"
+        ("static", archive)
     } else if shared.is_file() {
-        "dylib"
+        ("dylib", shared)
     } else {
+        if lib_dir.is_dir()
+            && lib_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.contains('.'))
+        {
+            println!("cargo:rerun-if-changed={}", lib_dir.display());
+        }
         return;
     };
 
+    println!("cargo:rerun-if-changed={}", linked_path.display());
     println!("cargo:rustc-cfg=has_regina_tsnet");
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib={link_kind}=regina_tsnet");
