@@ -423,23 +423,28 @@ fn is_tailnet_ip(ip: IpAddr) -> bool {
 
 fn is_local_or_lan_host(host: &str) -> bool {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") {
+    if lower.is_empty() {
+        return false;
+    }
+    if lower == "localhost"
+        || (lower.ends_with(".localhost") && lower.len() > ".localhost".len())
+        || (lower.ends_with(".local") && lower.len() > ".local".len())
+        || (lower.ends_with(".home.arpa") && lower.len() > ".home.arpa".len())
+    {
         return true;
     }
     let Ok(ip) = host.parse::<IpAddr>() else {
         return false;
     };
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || is_tailnet_ipv4(v4)
-        }
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || is_tailnet_ipv4(v4),
         IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_loopback() || mapped.is_private() || is_tailnet_ipv4(mapped);
+            }
             v6.is_loopback()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || is_tailnet_ipv6(v6)
         }
     }
 }
@@ -597,6 +602,24 @@ mod tests {
             validate_control_url("http://192.168.1.10:8080").unwrap(),
             "http://192.168.1.10:8080"
         );
+        assert_eq!(
+            validate_control_url("http://100.64.0.1:8080").unwrap(),
+            "http://100.64.0.1:8080"
+        );
+        assert_eq!(
+            validate_control_url("http://[fd7a:115c:a1e0::1]:8080").unwrap(),
+            "http://[fd7a:115c:a1e0::1]:8080"
+        );
+        assert_eq!(
+            validate_control_url("http://headscale.local:8080").unwrap(),
+            "http://headscale.local:8080"
+        );
+        assert_eq!(
+            validate_control_url("http://hs.home.arpa:8080").unwrap(),
+            "http://hs.home.arpa:8080"
+        );
+        assert!(validate_control_url("http://headscale.example.com").is_err());
+        assert!(validate_control_url("http://169.254.169.254:8080").is_err());
         assert!(validate_control_url("http://example.com").is_err());
         assert!(validate_control_url("https://user:pass@hs.example.com").is_err());
         assert!(validate_control_url("https://hs.example.com?foo=bar").is_err());

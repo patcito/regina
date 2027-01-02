@@ -588,6 +588,13 @@ impl NetworkController {
             (st.data_dir.clone(), st.prefs.clone())
         };
 
+        // Also remove any persisted tailscaled state on disk in Rust so a
+        // cold-process Sign Out & Reset cleans stale state even if Start()
+        // never ran in this process.
+        if let Err(err) = clean_headscale_state_dir(&data_dir) {
+            regina_client::logcat::warn(&format!("network: failed to clean headscale state dir: {err}"));
+        }
+
         if let Err(err) = settings_file::save_network_prefs(&data_dir, &prefs_after) {
             regina_client::logcat::warn(&format!("network: failed to save prefs after logout: {err}"));
         }
@@ -917,6 +924,52 @@ fn ensure_state_dir(data_dir: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Safely removes all entries inside `<data_dir>/headscale-state` without
+/// following symlinks. Leaves the directory itself in place.
+fn clean_headscale_state_dir(data_dir: &Path) -> Result<(), String> {
+    let dir = data_dir.join("headscale-state");
+    let meta = match std::fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("stat {}: {e}", dir.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to clean symlink state directory {}", dir.display()));
+    }
+    if !meta.is_dir() {
+        return Err(format!("state path {} is not a directory", dir.display()));
+    }
+    let entries = std::fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+    let mut first_err: Option<String> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let entry_meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(format!("stat {}: {e}", path.display()));
+                }
+                continue;
+            }
+        };
+        let res = if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
+            std::fs::remove_file(&path)
+        } else {
+            std::fs::remove_dir_all(&path)
+        };
+        if let Err(e) = res {
+            if first_err.is_none() {
+                first_err = Some(format!("remove {}: {e}", path.display()));
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        Err(err)
+    } else {
+        Ok(())
+    }
+}
+
 fn default_device_hostname() -> String {
     let raw = std::env::var("HOSTNAME")
         .ok()
@@ -1119,5 +1172,33 @@ mod tests {
         assert_eq!(check_control_url_inline("https://hs.example.com"), "");
         assert!(!check_control_url_inline("http://public.example.com").is_empty());
         assert!(!check_control_url_inline("not-a-url").is_empty());
+    }
+
+    #[test]
+    fn cold_process_state_dir_cleanup_removes_state_and_refuses_symlinks() {
+        let base = std::env::temp_dir().join(format!("regina-net-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_dir = ensure_state_dir(&base).unwrap();
+        let state_file = state_dir.join("tailscaled.state");
+        std::fs::write(&state_file, b"stale-key").unwrap();
+        assert!(state_file.exists());
+
+        clean_headscale_state_dir(&base).unwrap();
+        assert!(!state_file.exists(), "stale tailscaled.state must be removed");
+        assert!(state_dir.is_dir(), "headscale-state dir itself remains");
+
+        #[cfg(unix)]
+        {
+            let target = base.join("outside-target");
+            std::fs::create_dir_all(&target).unwrap();
+            let sentinel = target.join("keep.txt");
+            std::fs::write(&sentinel, b"do-not-delete").unwrap();
+            std::fs::remove_dir_all(&state_dir).unwrap();
+            std::os::unix::fs::symlink(&target, &state_dir).unwrap();
+
+            assert!(clean_headscale_state_dir(&base).is_err());
+            assert!(sentinel.exists(), "symlink target contents must not be touched");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

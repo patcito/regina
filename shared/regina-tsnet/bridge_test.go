@@ -27,7 +27,11 @@ func TestValidateConfig(t *testing.T) {
 		{ControlURL: "http://127.0.0.1:8080", StateDir: "/tmp/regina-hs"},
 		{ControlURL: "http://192.168.1.50:8080", StateDir: "/tmp/regina-hs"},
 		{ControlURL: "http://10.0.0.5:8080", StateDir: "/tmp/regina-hs"},
+		{ControlURL: "http://172.16.0.5:8080", StateDir: "/tmp/regina-hs"},
+		{ControlURL: "http://100.64.0.1:8080", StateDir: "/tmp/regina-hs"},
+		{ControlURL: "http://[fd7a:115c:a1e0::1]:8080", StateDir: "/tmp/regina-hs"},
 		{ControlURL: "http://headscale.local:8080", StateDir: "/tmp/regina-hs"},
+		{ControlURL: "http://hs.home.arpa:8080", StateDir: "/tmp/regina-hs"},
 	}
 	for _, cfg := range good {
 		got, err := ValidateConfig(cfg)
@@ -44,13 +48,18 @@ func TestValidateConfig(t *testing.T) {
 
 	bad := []Config{
 		{ControlURL: "", StateDir: "/tmp/regina-hs"},
-		{ControlURL: "http://hs.example.com", StateDir: "/tmp/regina-hs"},
+		{ControlURL: "http://headscale.example.com", StateDir: "/tmp/regina-hs"},
 		{ControlURL: "http://8.8.8.8:8080", StateDir: "/tmp/regina-hs"},
+		{ControlURL: "http://169.254.169.254:8080", StateDir: "/tmp/regina-hs"},
 		{ControlURL: "ftp://hs.example.com", StateDir: "/tmp/regina-hs"},
 		{ControlURL: "https://user:pass@hs.example.com", StateDir: "/tmp/regina-hs"},
 		{ControlURL: "https://hs.example.com?foo=bar", StateDir: "/tmp/regina-hs"},
 		{ControlURL: "https://hs.example.com", StateDir: ""},
 		{ControlURL: "https://hs.example.com", StateDir: "/"},
+		{ControlURL: "https://hs.example.com", StateDir: "../.."},
+		{ControlURL: "https://hs.example.com", StateDir: "relative/state"},
+		{ControlURL: "https://hs.example.com", StateDir: "/tmp"},
+		{ControlURL: "https://hs.example.com", StateDir: "/etc"},
 	}
 	for _, cfg := range bad {
 		if _, err := ValidateConfig(cfg); err == nil {
@@ -513,4 +522,157 @@ func TestConcurrentRelayOpenCloseUnderRace(t *testing.T) {
 	if st := b.Status(); st.ActiveRelays != 0 {
 		t.Fatalf("expected 0 active relays, got %d", st.ActiveRelays)
 	}
+}
+
+func TestStateDirRejectsSymlinkRelativeTraversalAndHome(t *testing.T) {
+	base := t.TempDir()
+	targetDir := filepath.Join(base, "real-target")
+	if err := os.MkdirAll(targetDir, 0700); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	sentinel := filepath.Join(targetDir, "keep-me.txt")
+	if err := os.WriteFile(sentinel, []byte("precious"), 0600); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+	symlinkDir := filepath.Join(base, "symlink-state")
+	if err := os.Symlink(targetDir, symlinkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	// Symlink state_dir must be rejected by both ValidateConfig and cleanStateDir.
+	if _, err := ValidateConfig(Config{ControlURL: "https://hs.example.com", StateDir: symlinkDir}); err == nil {
+		t.Fatalf("expected symlink state_dir to be rejected")
+	}
+	if err := cleanStateDir(symlinkDir); err == nil {
+		t.Fatalf("expected cleanStateDir to reject symlink state_dir")
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("sentinel behind symlink must remain untouched: %v", err)
+	}
+
+	// Relative traversal must be rejected.
+	for _, rel := range []string{"../..", "./state", "foo/../bar"} {
+		if _, err := ValidateConfig(Config{ControlURL: "https://hs.example.com", StateDir: rel}); err == nil {
+			t.Fatalf("expected relative state_dir %q to be rejected", rel)
+		}
+		if err := cleanStateDir(rel); err == nil {
+			t.Fatalf("expected cleanStateDir to reject relative path %q", rel)
+		}
+	}
+
+	// $HOME must be rejected.
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if _, err := ValidateConfig(Config{ControlURL: "https://hs.example.com", StateDir: home}); err == nil {
+			t.Fatalf("expected $HOME (%q) state_dir to be rejected", home)
+		}
+		if err := cleanStateDir(home); err == nil {
+			t.Fatalf("expected cleanStateDir to reject $HOME (%q)", home)
+		}
+	}
+}
+
+func TestConcurrentLifecycleStartStopLogoutUnderRace(t *testing.T) {
+	stateDir := t.TempDir()
+	var mu sync.Mutex
+	var created []*fakeBackend
+
+	b := newBridgeWithFactory(func(cfg Config, logf func(string, ...any)) Backend {
+		fb := newFakeBackend()
+		mu.Lock()
+		created = append(created, fb)
+		mu.Unlock()
+		return fb
+	})
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := range 10 {
+				switch (worker + j) % 3 {
+				case 0:
+					_ = b.Start(Config{
+						ControlURL: "https://hs.example.com",
+						Hostname:   "node-" + string(rune('a'+(j%4))),
+						StateDir:   stateDir,
+					})
+				case 1:
+					_ = b.Stop()
+				case 2:
+					_ = b.Logout()
+				}
+				_ = b.Status()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if err := b.Stop(); err != nil {
+		t.Fatalf("final Stop: %v", err)
+	}
+	if st := b.Status(); st.State != StateStopped {
+		t.Fatalf("expected stopped after final Stop, got %+v", st)
+	}
+
+	// Every backend that was started must have been closed cleanly (no leaks).
+	mu.Lock()
+	defer mu.Unlock()
+	for idx, fb := range created {
+		if fb.started.Load() != fb.closed.Load() {
+			t.Fatalf("backend #%d leaked: started=%d closed=%d", idx, fb.started.Load(), fb.closed.Load())
+		}
+	}
+}
+
+func TestUDPRelayTeardownOnRemoteClose(t *testing.T) {
+	// net.Pipe simulates a remote tsnet UDP conn that can be closed abruptly.
+	remoteSide, relaySide := net.Pipe()
+	defer remoteSide.Close()
+
+	b := NewBridge()
+	b.testDialer = &mockDialer{
+		dialFn: func(ctx context.Context, network, address string) (net.Conn, error) {
+			return relaySide, nil
+		},
+	}
+
+	_, localAddr, err := b.OpenUDPRelay("100.64.0.7:4433", 2*time.Second)
+	if err != nil {
+		t.Fatalf("OpenUDPRelay: %v", err)
+	}
+	if st := b.Status(); st.ActiveRelays != 1 {
+		t.Fatalf("expected 1 active relay, got %d", st.ActiveRelays)
+	}
+
+	// Send one packet so clientAddr is learned and Remote->Local loop enters Read().
+	client, err := net.Dial("udp4", localAddr)
+	if err != nil {
+		t.Fatalf("dial local relay: %v", err)
+	}
+	defer client.Close()
+
+	readReady := make(chan struct{})
+	go func() {
+		buf := make([]byte, 64)
+		_, _ = remoteSide.Read(buf)
+		close(readReady)
+	}()
+
+	if _, err := client.Write([]byte("ping")); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	<-readReady
+
+	// Close the remote connection; the UDP relay must tear down and unregister itself.
+	_ = remoteSide.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b.Status().ActiveRelays == 0 {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected UDP relay to tear down on remote close, still have %d active relays", b.Status().ActiveRelays)
 }

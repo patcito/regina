@@ -485,18 +485,50 @@ build_target() {
     windows-x86_64)
       goos="windows"; goarch="amd64"; buildmode="c-shared"
       out_file="$out/bin/regina_tsnet.dll"
-      if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-        cc="$(command -v x86_64-w64-mingw32-gcc)"
-        cxx="$(command -v x86_64-w64-mingw32-g++ || true)"
-      elif [ -n "$ZIG" ]; then
-        cc="$WORK_DIR/cc/windows-x86_64-cc"
-        cxx="$WORK_DIR/cc/windows-x86_64-cxx"
-        write_wrapper "$cc" "exec $(printf '%q' "$ZIG") cc -target x86_64-windows-gnu \"\$@\""
-        write_wrapper "$cxx" "exec $(printf '%q' "$ZIG") c++ -target x86_64-windows-gnu \"\$@\""
-      else
-        BLOCKED+=("$t: neither x86_64-w64-mingw32-gcc nor zig found")
-        return 0
-      fi
+      case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+          # Native Windows Go (go.exe) under Git Bash expects Windows paths and
+          # cannot execute POSIX #!/usr/bin/env bash wrappers directly.
+          if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+            cc="$(cygpath -w "$(command -v x86_64-w64-mingw32-gcc)")"
+            if command -v x86_64-w64-mingw32-g++ >/dev/null 2>&1; then
+              cxx="$(cygpath -w "$(command -v x86_64-w64-mingw32-g++)")"
+            fi
+          elif command -v gcc >/dev/null 2>&1; then
+            cc="$(cygpath -w "$(command -v gcc)")"
+            if command -v g++ >/dev/null 2>&1; then
+              cxx="$(cygpath -w "$(command -v g++)")"
+            fi
+          elif [ -n "$ZIG" ]; then
+            local win_zig
+            win_zig="$(cygpath -w "$ZIG")"
+            mkdir -p "$WORK_DIR/cc"
+            local cc_cmd="$WORK_DIR/cc/windows-x86_64-cc.cmd"
+            local cxx_cmd="$WORK_DIR/cc/windows-x86_64-cxx.cmd"
+            printf '@echo off\r\n"%s" cc -target x86_64-windows-gnu %%*\r\n' "$win_zig" >"$cc_cmd"
+            printf '@echo off\r\n"%s" c++ -target x86_64-windows-gnu %%*\r\n' "$win_zig" >"$cxx_cmd"
+            cc="$(cygpath -w "$cc_cmd")"
+            cxx="$(cygpath -w "$cxx_cmd")"
+          else
+            BLOCKED+=("$t: neither x86_64-w64-mingw32-gcc, gcc, nor zig found")
+            return 0
+          fi
+          ;;
+        *)
+          if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+            cc="$(command -v x86_64-w64-mingw32-gcc)"
+            cxx="$(command -v x86_64-w64-mingw32-g++ || true)"
+          elif [ -n "$ZIG" ]; then
+            cc="$WORK_DIR/cc/windows-x86_64-cc"
+            cxx="$WORK_DIR/cc/windows-x86_64-cxx"
+            write_wrapper "$cc" "exec $(printf '%q' "$ZIG") cc -target x86_64-windows-gnu \"\$@\""
+            write_wrapper "$cxx" "exec $(printf '%q' "$ZIG") c++ -target x86_64-windows-gnu \"\$@\""
+          else
+            BLOCKED+=("$t: neither x86_64-w64-mingw32-gcc nor zig found")
+            return 0
+          fi
+          ;;
+      esac
       cgo_cflags="-O2"
       ;;
   esac
@@ -514,13 +546,22 @@ build_target() {
   [ -n "$ar" ] && env_args+=("AR=$ar")
   [ -n "$cgo_ldflags" ] && env_args+=("CGO_LDFLAGS=$cgo_ldflags")
 
+  local go_out_file="$out_file"
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      if command -v cygpath >/dev/null 2>&1; then
+        go_out_file="$(cygpath -w "$out_file")"
+      fi
+      ;;
+  esac
+
   local go_cmd=(
     go build
     -trimpath
     "-tags=$TSNET_BUILD_TAGS"
     "-buildmode=$buildmode"
     "-ldflags=-s -w"
-    -o "$out_file"
+    -o "$go_out_file"
     .
   )
 

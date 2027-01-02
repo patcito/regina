@@ -204,9 +204,9 @@ func ValidateConfig(in Config) (Config, error) {
 	if cfg.StateDir == "" {
 		return Config{}, errors.New("state_dir is required")
 	}
-	cleanDir := filepath.Clean(cfg.StateDir)
-	if isRootPath(cleanDir) {
-		return Config{}, errors.New("state_dir must not be a filesystem root")
+	cleanDir, err := validateStateDir(cfg.StateDir, false)
+	if err != nil {
+		return Config{}, err
 	}
 	cfg.StateDir = cleanDir
 
@@ -218,8 +218,13 @@ func ValidateConfig(in Config) (Config, error) {
 
 func isLocalOrLANHost(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(host, "."))
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") ||
-		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".home.arpa") {
+	if h == "" {
+		return false
+	}
+	if h == "localhost" ||
+		(strings.HasSuffix(h, ".localhost") && len(h) > len(".localhost")) ||
+		(strings.HasSuffix(h, ".local") && len(h) > len(".local")) ||
+		(strings.HasSuffix(h, ".home.arpa") && len(h) > len(".home.arpa")) {
 		return true
 	}
 	addr, err := netip.ParseAddr(h)
@@ -227,7 +232,23 @@ func isLocalOrLANHost(host string) bool {
 		return false
 	}
 	addr = addr.Unmap()
-	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+	if addr.IsLoopback() || addr.IsPrivate() {
+		return true
+	}
+	return isTailnetIP(addr)
+}
+
+func isTailnetIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if addr.Is4() {
+		b := addr.As4()
+		return b[0] == 100 && (b[1]&0b1100_0000) == 64
+	}
+	if addr.Is6() {
+		b := addr.As16()
+		return b[0] == 0xfd && b[1] == 0x7a && b[2] == 0x11 && b[3] == 0x5c && b[4] == 0xa1 && b[5] == 0xe0
+	}
+	return false
 }
 
 func isRootPath(p string) bool {
@@ -237,6 +258,118 @@ func isRootPath(p string) bool {
 	vol := filepath.VolumeName(p)
 	rest := strings.TrimPrefix(p, vol)
 	return rest == "" || rest == string(filepath.Separator) || rest == "/"
+}
+
+func isForbiddenStateDir(p string) bool {
+	clean := filepath.Clean(p)
+	if isRootPath(clean) {
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if pathsEqual(clean, filepath.Clean(home)) {
+			return true
+		}
+		if resolvedHome, err := filepath.EvalSymlinks(home); err == nil && resolvedHome != "" {
+			if pathsEqual(clean, filepath.Clean(resolvedHome)) {
+				return true
+			}
+		}
+	}
+	norm := strings.ToLower(filepath.ToSlash(clean))
+	norm = strings.TrimRight(norm, "/")
+	// Top-level Unix system directories (and macOS /private equivalents).
+	switch norm {
+	case "/etc", "/usr", "/var", "/tmp", "/bin", "/sbin", "/lib", "/lib64",
+		"/opt", "/root", "/home", "/users", "/system", "/library", "/applications",
+		"/dev", "/proc", "/sys", "/run", "/boot", "/mnt", "/media", "/srv",
+		"/private", "/private/etc", "/private/tmp", "/private/var":
+		return true
+	}
+	// Top-level Windows system directories (e.g. c:/users, c:/windows).
+	if len(norm) >= 2 && norm[1] == ':' {
+		rest := norm[2:]
+		switch rest {
+		case "", "/users", "/windows", "/program files", "/program files (x86)", "/programdata", "/temp":
+			return true
+		}
+	}
+	return false
+}
+
+func pathsEqual(a, b string) bool {
+	if a == b {
+		return true
+	}
+	// Handle case-insensitive Windows drive paths cleanly.
+	if filepath.VolumeName(a) != "" || filepath.VolumeName(b) != "" {
+		return strings.EqualFold(filepath.ToSlash(a), filepath.ToSlash(b))
+	}
+	return false
+}
+
+// resolveWithExistingAncestor resolves symlinks in the deepest existing ancestor
+// of clean and rejoins any non-existent trailing path components.
+func resolveWithExistingAncestor(clean string) (string, error) {
+	cur := clean
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// validateStateDir verifies that raw is an absolute, non-symlink, non-system
+// state directory safe for storing or cleaning Headscale state files.
+func validateStateDir(raw string, mustExist bool) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("state_dir is required")
+	}
+	if !filepath.IsAbs(raw) {
+		return "", errors.New("state_dir must be an absolute path")
+	}
+	clean := filepath.Clean(raw)
+	if isForbiddenStateDir(clean) {
+		return "", fmt.Errorf("state_dir %q is a forbidden system or home directory", clean)
+	}
+
+	info, err := os.Lstat(clean)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("state_dir must not be a symlink")
+		}
+		if !info.IsDir() {
+			return "", errors.New("state_dir must be a directory")
+		}
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("stat state_dir: %w", err)
+	} else if mustExist {
+		return "", err
+	}
+
+	// Resolve symlinks in existing ancestors and re-check against forbidden paths.
+	canonical, err := resolveWithExistingAncestor(clean)
+	if err != nil {
+		return "", fmt.Errorf("resolve state_dir: %w", err)
+	}
+	if isForbiddenStateDir(canonical) {
+		return "", fmt.Errorf("state_dir %q resolves to a forbidden system or home directory", clean)
+	}
+	return clean, nil
 }
 
 var (
@@ -333,12 +466,13 @@ type session struct {
 
 // Bridge manages a single embedded Headscale tsnet instance and its loopback relays.
 type Bridge struct {
-	mu          sync.Mutex
-	factory     backendFactory
-	logs        *logRing
-	sess        *session
-	nextSessID  uint64
-	status      Status
+	lifecycleMu  sync.Mutex // serializes Start, Stop, and Logout transitions
+	mu           sync.Mutex // short-lived lock for Status, sess pointer, and activeDialer
+	factory      backendFactory
+	logs         *logRing
+	sess         *session
+	nextSessID   uint64
+	status       Status
 	lastStateDir string
 
 	relaysMu    sync.Mutex
@@ -369,6 +503,9 @@ func (b *Bridge) Start(raw Config) error {
 	if cfg.AuthKey != "" {
 		b.logs.addSecret(cfg.AuthKey)
 	}
+
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
 
 	b.mu.Lock()
 	if b.sess != nil {
@@ -596,6 +733,9 @@ func (b *Bridge) shutdownSession(sess *session) {
 
 // Stop closes all active relays and stops the tsnet server.
 func (b *Bridge) Stop() error {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+
 	b.mu.Lock()
 	sess := b.sess
 	b.sess = nil
@@ -614,6 +754,9 @@ func (b *Bridge) Stop() error {
 // Logout logs out the node (best-effort with short timeout), stops the server,
 // and removes state files inside the configured state_dir safely.
 func (b *Bridge) Logout() error {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+
 	b.mu.Lock()
 	sess := b.sess
 	stateDir := b.lastStateDir
@@ -652,16 +795,19 @@ func (b *Bridge) Logout() error {
 	return nil
 }
 
-// cleanStateDir removes files ONLY inside the configured state_dir (never removing
-// state_dir itself if it's empty/root, and rejecting empty or root paths).
+// cleanStateDir removes files ONLY inside the configured state_dir (rejecting
+// relative paths, symlinks, root, $HOME, and top-level system directories).
 func cleanStateDir(stateDir string) error {
 	stateDir = strings.TrimSpace(stateDir)
 	if stateDir == "" {
 		return nil
 	}
-	clean := filepath.Clean(stateDir)
-	if isRootPath(clean) {
-		return errors.New("refusing to clean root state_dir")
+	clean, err := validateStateDir(stateDir, true)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
 	}
 	entries, err := os.ReadDir(clean)
 	if err != nil {

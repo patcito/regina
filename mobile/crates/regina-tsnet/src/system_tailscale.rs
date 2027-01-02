@@ -205,12 +205,16 @@ pub fn parse_tailscale_status_json(json_str: &str) -> Option<SystemTailscaleStat
 pub fn parse_proc_if_inet6(content: &str) -> Option<(String, Ipv6Addr)> {
     for line in content.lines() {
         let mut parts = line.split_whitespace();
-        let hex = parts.next()?;
-        let _idx = parts.next()?;
-        let _prefix = parts.next()?;
-        let _scope = parts.next()?;
-        let _flags = parts.next()?;
-        let ifname = parts.next()?;
+        let (Some(hex), Some(_idx), Some(_prefix), Some(_scope), Some(_flags), Some(ifname)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
         if hex.len() != 32 || !is_tunnel_interface_name(ifname) {
             continue;
         }
@@ -707,6 +711,18 @@ fd7a115ca1e000000000000000000007 03 30 00 80     tun0\n";
         let got = parse_proc_if_inet6(sample).expect("should match tun0 tailnet v6");
         assert_eq!(got.0, "tun0");
         assert_eq!(got.1, "fd7a:115c:a1e0::7".parse::<Ipv6Addr>().unwrap());
+    }
+
+    #[test]
+    fn parse_proc_if_inet6_skips_blank_and_malformed_lines() {
+        let sample = "\n\
+   \n\
+malformed line with too few columns\n\
+zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz 03 30 00 80 tun0\n\
+fd7a115ca1e00000000000000000000b 03 30 00 80     tun0\n";
+        let got = parse_proc_if_inet6(sample).expect("should skip bad lines and match tun0");
+        assert_eq!(got.0, "tun0");
+        assert_eq!(got.1, "fd7a:115c:a1e0::b".parse::<Ipv6Addr>().unwrap());
     }
 
     #[test]

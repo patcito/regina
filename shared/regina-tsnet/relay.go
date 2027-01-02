@@ -104,6 +104,15 @@ func (b *Bridge) OpenUDPRelay(remoteAddr string, timeout time.Duration) (uint64,
 	b.relays[id] = handle
 	b.relaysMu.Unlock()
 
+	teardown := func() {
+		b.removeRelay(id)
+		handle.closeEnd.Do(func() {
+			if handle.closeFn != nil {
+				handle.closeFn()
+			}
+		})
+	}
+
 	// Local -> Remote
 	handle.wg.Add(1)
 	go func() {
@@ -112,6 +121,7 @@ func (b *Bridge) OpenUDPRelay(remoteAddr string, timeout time.Duration) (uint64,
 		for {
 			n, src, err := localConn.ReadFromUDP(buf)
 			if err != nil {
+				teardown()
 				return
 			}
 			if src == nil || !src.IP.IsLoopback() {
@@ -132,12 +142,8 @@ func (b *Bridge) OpenUDPRelay(remoteAddr string, timeout time.Duration) (uint64,
 			clientMu.Unlock()
 
 			if _, err := remoteConn.Write(buf[:n]); err != nil {
-				select {
-				case <-closed:
-					return
-				default:
-					continue
-				}
+				teardown()
+				return
 			}
 		}
 	}()
@@ -162,15 +168,12 @@ func (b *Bridge) OpenUDPRelay(remoteAddr string, timeout time.Duration) (uint64,
 		for {
 			n, err := remoteConn.Read(buf)
 			if err != nil {
+				teardown()
 				return
 			}
 			if _, err := localConn.WriteToUDP(buf[:n], dst); err != nil {
-				select {
-				case <-closed:
-					return
-				default:
-					return
-				}
+				teardown()
+				return
 			}
 		}
 	}()

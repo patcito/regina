@@ -4100,15 +4100,14 @@ component Regina
     tailnetHintDismissed = false
     send netDid = networkSetMode(m)
   action connectHeadscale
-    netErr = ""
-    netNote = ""
-    let authKeyVal = netAuthKey
-    let clearKey = netClearKey
-    netAuthKey = ""
-    netClearKey = false
-    netUrlTouched = false
-    netHostTouched = false
-    send netDid = networkConnect(netUrlDraft, netHostDraft, authKeyVal, clearKey)
+    if netCanConnect
+      netErr = ""
+      netNote = ""
+      let authKeyVal = netAuthKey
+      let clearKey = netClearKey
+      netAuthKey = ""
+      netClearKey = false
+      send netDid = networkConnect(netUrlDraft, netHostDraft, authKeyVal, clearKey)
   action reconnectHeadscale
     netErr = ""
     netNote = ""
@@ -4139,6 +4138,8 @@ component Regina
       netErr = err
     else
       netErr = ""
+      netUrlTouched = false
+      netHostTouched = false
   action afterNetLoginOpen
     let err = reply(netLoginOpened)
     if err != ""
