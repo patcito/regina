@@ -49,6 +49,11 @@ else
   echo "==> ghostty: applied $(basename "$patch")"
 fi
 
+echo "==> regina_tsnet.dll for windows-x86_64 (scripts/build-tsnet-libs.sh)"
+if ! "${ROOT}/scripts/build-tsnet-libs.sh" --verify-only --target windows-x86_64 >/dev/null 2>&1; then
+  "${ROOT}/scripts/build-tsnet-libs.sh" --strict --target windows-x86_64
+fi
+
 echo "==> Exact ${PIN} (scripts/mobile/fetch-exact)"
 # The SDK first, then the Rust it pins, then its setup (which wants that Rust).
 REGINA_NO_SAFEWRAP=1 "${ROOT}/scripts/mobile/fetch-exact" --no-install
@@ -80,6 +85,10 @@ exe="$(cygpath -u "$exe")"
 # Exact's run bookkeeping and its icon cache (the .res is linked into the exe)
 # are not part of the app.
 rm -rf "$pkg/opened.json" "$pkg/opened.log" "$pkg/windows-icons"
+# Bundle regina_tsnet.dll next to Regina.exe so embedded Headscale loads dynamically at runtime.
+tsnet_dll="${ROOT}/mobile/libs/windows-x86_64/bin/regina_tsnet.dll"
+[ -f "$tsnet_dll" ] || { echo "$0: missing $tsnet_dll (run scripts/build-tsnet-libs.sh --target windows-x86_64)" >&2; exit 1; }
+cp -f "$tsnet_dll" "$pkg/regina_tsnet.dll"
 basename "$exe" >"${OUT}/app-exe.txt"
 echo "==> ${exe} ($(wc -c <"$exe" | tr -d ' ') bytes); the folder:"
 (cd "$pkg" && find . -maxdepth 1 | sort)

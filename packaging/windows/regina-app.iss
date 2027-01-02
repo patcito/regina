@@ -1,7 +1,7 @@
 ; The Windows desktop app's installer, regina-app-windows-x86_64-setup.exe
 ; (Inno Setup 6; scripts/windows/package-app.sh runs ISCC with these defines):
 ;
-;   REGINA_APP_DIR      the app folder Exact packaged (the .exe, its DLLs, assets)
+;   REGINA_APP_DIR      the app folder Exact packaged (the .exe, regina_tsnet.dll, its DLLs, assets)
 ;   REGINA_APP_EXE      the app executable's file name in that folder
 ;   REGINA_APP_VERSION  the release (0.1.40)
 ;   REGINA_CORE_EXE     optional: regina-core.exe of the same release; when given,

@@ -23,6 +23,7 @@ regina-app = { path = "../../crates/regina-app" }
 regina-vt = { path = "../../crates/regina-vt" }
 regina-terminal = { path = "../../crates/regina-terminal" }
 regina-client = { path = "../../crates/regina-client" }
+regina-tsnet = { path = "../../crates/regina-tsnet" }
 # A theme's background image (background.rs): the PNG and JPEG decoders Exact's own image code uses.
 png = "0.18"
 zune-jpeg = "0.5"

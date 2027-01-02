@@ -30,6 +30,7 @@ icons
   icon.key-down = icon(sf "arrow.down", svg "icons/key-down.svg")
   icon.set-general = icon(sf "slider.horizontal.3", svg "icons/set-general.svg")
   icon.set-hosts = icon(sf "display.2", svg "icons/set-hosts.svg")
+  icon.set-network = icon(sf "network", svg "icons/set-network.svg")
   icon.set-interface = icon(sf "circle.lefthalf.filled", svg "icons/set-interface.svg")
   icon.set-themes = icon(sf "paintpalette", svg "icons/set-themes.svg")
   icon.set-terminal = icon(sf "apple.terminal", svg "icons/set-terminal.svg")

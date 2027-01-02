@@ -44,6 +44,11 @@ echo "==> libghostty-vt for ${libs} (scripts/build-mobile-libs.sh)"
 # llvm), put first on PATH for this step only, so Apple's clang stays the compiler.
 PATH="${LLVM_BIN:+$LLVM_BIN:}$PATH" ZIG="$(command -v zig)" "${ROOT}/scripts/build-mobile-libs.sh" --target "$libs"
 
+echo "==> libregina_tsnet for ${libs} (scripts/build-tsnet-libs.sh)"
+if ! PATH="${LLVM_BIN:+$LLVM_BIN:}$PATH" "${ROOT}/scripts/build-tsnet-libs.sh" --verify-only --target "$libs" >/dev/null 2>&1; then
+  PATH="${LLVM_BIN:+$LLVM_BIN:}$PATH" "${ROOT}/scripts/build-tsnet-libs.sh" --strict --target "$libs"
+fi
+
 echo "==> Exact (scripts/mobile/fetch-exact)"
 # The SDK first, then the Rust it pins, then its setup (which wants that Rust).
 REGINA_NO_SAFEWRAP=1 "${ROOT}/scripts/mobile/fetch-exact" --no-install

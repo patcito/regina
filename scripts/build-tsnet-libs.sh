@@ -344,7 +344,24 @@ if [ "$VERIFY_ONLY" = 1 ]; then
   failed=0
   for t in "${REQUESTED[@]}"; do
     note "verifying $t"
-    verify_output "$t" "$OUT_DIR/$t" || failed=1
+    if ! verify_output "$t" "$OUT_DIR/$t"; then
+      failed=1
+      continue
+    fi
+    # Check staleness against Go bridge sources and module manifests.
+    art="$OUT_DIR/$t/lib/libregina_tsnet.a"
+    case "$t" in
+      android-*) art="$OUT_DIR/$t/lib/libregina_tsnet.so" ;;
+      windows-*) art="$OUT_DIR/$t/bin/regina_tsnet.dll" ;;
+    esac
+    for src in "$GO_SRC"/*.go "$GO_SRC/go.mod" "$GO_SRC/go.sum"; do
+      [ -f "$src" ] || continue
+      if [ "$src" -nt "$art" ]; then
+        echo "  STALE: $src is newer than $art"
+        failed=1
+        break
+      fi
+    done
   done
   exit "$failed"
 fi

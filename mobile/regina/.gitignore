@@ -1,6 +1,7 @@
 # Exact writes these; none is source.
 /.vendor/
 /.exact/
+/android/jniLibs/
 /target/
 /dist/
 /node_modules/

@@ -19,6 +19,10 @@ OUT="$(cd "$3" && pwd)"
 CORE="${4:-}"
 [ -f "${APP_DIR}/${APP_EXE}" ] || { echo "$0: no ${APP_EXE} in ${APP_DIR}" >&2; exit 2; }
 [ -z "$CORE" ] || [ -f "$CORE" ] || { echo "$0: no $CORE" >&2; exit 2; }
+if [ ! -f "${APP_DIR}/regina_tsnet.dll" ] && [ -f "${ROOT}/mobile/libs/windows-x86_64/bin/regina_tsnet.dll" ]; then
+  cp -f "${ROOT}/mobile/libs/windows-x86_64/bin/regina_tsnet.dll" "${APP_DIR}/regina_tsnet.dll"
+fi
+[ -f "${APP_DIR}/regina_tsnet.dll" ] || echo "$0: warning: regina_tsnet.dll not found in ${APP_DIR}; embedded Headscale will be unavailable" >&2
 
 ISCC="$(command -v iscc || command -v ISCC || true)"
 for c in "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/c/Program Files/Inno Setup 6/ISCC.exe"; do

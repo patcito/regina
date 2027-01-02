@@ -49,6 +49,7 @@ use regina_app::{keys, settings, themes, AppKind, Status};
 use serde_json::json;
 
 pub mod wire;
+pub mod network;
 mod appearance;
 mod background;
 mod ctl;
@@ -67,7 +68,7 @@ mod shapes {
 }
 use shapes::{
     AgentRow, TgChat, TgGeneral, TgHeld, TgKind, TgLink, AppColors, About, AppUpdate, PreviousState, Card, Check, Choice, ContractValue, CoreStatus, Machine, MachineList, Diag, Hit, Home, HostBlock, HostRow, LegacySettings, License, Line,
-    CtlCmd, FloatWin, Overview, OvSpace, OvTab, OvTile, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, GoSpace, Term, TermFrame, Theme,
+    CtlCmd, FloatWin, NetworkState, Overview, OvSpace, OvTab, OvTile, Pairing, PaneDivider, PaneFrame, PaneLayout, PanePlace, Reply, Row, Section, Span, Switcher, TabItem, GoSpace, Term, TermFrame, Theme,
     Worktree, WtRow,
 };
 
@@ -108,7 +109,7 @@ impl PayloadParser for WireParser {
     }
 }
 
-/// A libghostty-vt grid as a terminal's styled runs (the placeholder canvas).
+// A libghostty-vt grid as a terminal's styled runs (the placeholder canvas).
 
 const HOSTS_FILE: &str = "app:/data/hosts.json";
 const REPORT_FILE: &str = "app:/cache/regina-diagnostics.txt";
@@ -130,6 +131,8 @@ pub struct Regina {
     native: Native,
     /// The network: one connection per paired host, and the canvas's links.
     wire: wire::Wire,
+    /// Embedded Headscale + System Tailscale runtime controller and `MeshDialer`.
+    network: network::NetworkController,
     /// The legacy store was looked for (once, with the hosts file).
     migrated: bool,
     /// The legacy secret is to be forgotten once the new one is written.
@@ -286,7 +289,8 @@ impl Default for Regina {
             option_env!("REGINA_GIT_SHA").unwrap_or("unknown"),
         ));
         let native = Native::default();
-        let wire = wire::Wire::new(native.clone());
+        let network = network::NetworkController::new(native.clone());
+        let wire = wire::Wire::with_mesh(native.clone(), network.dialer());
         // The terminals' streams are applied off this thread (terminal::sync): each applied unit asks the
         // view for the frame again.
         let screen = native.clone();
@@ -296,6 +300,7 @@ impl Default for Regina {
             core: AppCore::new(real),
             native,
             wire,
+            network,
             migrated: false,
             legacy_forget: false,
             pending: Vec::new(),
@@ -944,6 +949,38 @@ fn refused(error: impl std::fmt::Display) -> Value {
     reply(false, error.to_string(), "refused", "")
 }
 
+fn network_state_value(v: network::NetworkView) -> Value {
+    NetworkState {
+        mode: v.mode,
+        embedded_available: v.embedded_available,
+        embedded_configured: v.embedded_configured,
+        embedded_state: v.embedded_state,
+        embedded_state_label: v.embedded_state_label,
+        embedded_ipv4: v.embedded_ipv4,
+        embedded_ipv6: v.embedded_ipv6,
+        embedded_magic_dns: v.embedded_magic_dns,
+        embedded_browse_url: v.embedded_browse_url,
+        embedded_derp: v.embedded_derp,
+        embedded_error: v.embedded_error,
+        control_url: v.control_url,
+        hostname: v.hostname,
+        default_hostname: v.default_hostname,
+        has_auth_key: v.has_auth_key,
+        system_detected: v.system_detected,
+        system_running: v.system_running,
+        system_ipv4: v.system_ipv4,
+        system_magic_dns: v.system_magic_dns,
+        summary_label: v.summary_label,
+        summary_short: v.summary_short,
+        summary_tone: v.summary_tone,
+        needs_setup: v.needs_setup,
+        show_system_switch_hint: v.show_system_switch_hint,
+        tailnet_unreachable: v.tailnet_unreachable,
+        active_tailnet_ip: v.active_tailnet_ip,
+    }
+    .to_value()
+}
+
 /// The pure sources: no clock, no storage. The bake answers these too.
 fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
     Some(Ok(match source {
@@ -1055,6 +1092,7 @@ fn pure(source: &str, args: &[Value]) -> Option<Result<Value, DataError>> {
             .collect(),
         }
         .to_value(),
+        "checkHeadscaleUrl" => Value::str(&network::check_control_url_inline(&text(args, 0))),
         "checkManual" => {
             let form = ManualForm {
                 address: text(args, 0),
@@ -1136,6 +1174,7 @@ fn placeholder(source: &str) -> Option<Value> {
         }
         .to_value(),
         "hosts" | "diagnostics" | "logs" | "downloadReady" => Value::list(vec![]),
+        "networkStatus" => network_state_value(network::NetworkView::default()),
         "machines" => MachineList { connected: false, listed: false, error: String::new(), note: String::new(), busy: false, rows: vec![] }.to_value(),
         "previousState" => PreviousState { offered: false, path: String::new(), busy: false, note: String::new(), error: String::new(), codex_trust_needed: false, codex_trust_message: String::new() }.to_value(),
         "agentThemeRows" | "telegramLive" => Value::list(vec![]),
@@ -1235,14 +1274,43 @@ impl Regina {
     /// is drawn into the canvas's sessions at once, whether or not the
     /// terminal screen is open, so no output waits or is lost.
     fn live(&mut self, store: &mut Store, source: &str, args: &[Value]) -> Result<Answer, DataError> {
+        self.network.ensure_booted(store);
+        self.pump_network();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if matches!(source, "hosts" | "home" | "controlInbox") {
             self.poll_core_hosts();
         }
         let answer = self.live_source(store, source, args);
+        self.pump_network();
         self.pump_terminals();
         self.warm_terminals();
         answer
+    }
+
+    fn pump_network(&mut self) {
+        for line in self.network.drain_logs() {
+            self.core.push_log(format!("tsnet: {line}"));
+        }
+        if self.network.take_became_running() {
+            self.core.push_log("embedded Headscale connected: refreshing tailnet hosts");
+            self.core.refresh();
+            self.core.wake_reconnecting();
+        }
+    }
+
+    fn reconnect_tailnet_hosts(&mut self) {
+        let ids: Vec<String> = self
+            .core
+            .paired()
+            .iter()
+            .filter(|h| regina_app::network::host_uses_tailnet(h))
+            .map(|h| h.id.clone())
+            .collect();
+        for id in ids {
+            self.core.disconnect(&id);
+            self.core.connect(&id);
+        }
+        self.core.refresh();
     }
 
     /// Answers a live source or a mutation once the hosts are loaded. `now`
@@ -1720,6 +1788,72 @@ impl Regina {
                 core.tick(number(args, 0));
                 Value::list(core.logs().iter().rev().map(|l| Value::str(l)).collect())
             }
+            "networkStatus" => {
+                core.tick(number(args, 0));
+                let view = self.network.view(core.paired());
+                network_state_value(view)
+            }
+            "networkSetMode" => {
+                let mode = text(args, 0);
+                match self.network.set_mode(store, &mode) {
+                    Ok(outcome) => {
+                        if outcome.reconnect_hosts {
+                            self.reconnect_tailnet_hosts();
+                        }
+                        ok("")
+                    }
+                    Err(e) => refused(e),
+                }
+            }
+            "networkConnect" => {
+                let url = text(args, 0);
+                let host = text(args, 1);
+                let auth_key = text(args, 2);
+                let clear_key = flag(args, 3);
+                match self.network.connect(store, &url, &host, &auth_key, clear_key) {
+                    Ok(outcome) => {
+                        if outcome.reconnect_hosts {
+                            self.reconnect_tailnet_hosts();
+                        }
+                        ok("")
+                    }
+                    Err(e) => refused(e),
+                }
+            }
+            "networkReconnect" => match self.network.reconnect(store) {
+                Ok(outcome) => {
+                    if outcome.reconnect_hosts {
+                        self.reconnect_tailnet_hosts();
+                    }
+                    ok("")
+                }
+                Err(e) => refused(e),
+            },
+            "networkLogout" => match self.network.logout(store) {
+                Ok(outcome) => {
+                    if outcome.reconnect_hosts {
+                        self.reconnect_tailnet_hosts();
+                    }
+                    ok("")
+                }
+                Err(e) => refused(e),
+            },
+            "networkOpenLoginUrl" => match self.network.open_login_url() {
+                Ok(outcome) => ok(outcome.open_url.unwrap_or_default()),
+                Err(e) => refused(e),
+            },
+            "networkRefresh" => {
+                self.network.refresh();
+                ok("")
+            }
+            "networkCopy" => {
+                let val = text(args, 0);
+                if clipboard::copy(&val) {
+                    ok("")
+                } else {
+                    ok(val)
+                }
+            }
             // ---- mutations ----
             "pairManual" | "pairPayload" => {
                 // The very same pairing asked for again at once is answered as the
@@ -1982,7 +2116,9 @@ impl Regina {
             }
             "exportDiagnostics" => {
                 core.set_demo(flag(args, 1));
-                let report = core.diagnostics_report(&text(args, 0));
+                let mut report = core.diagnostics_report(&text(args, 0));
+                report.push('\n');
+                report.push_str(&self.network.diagnostics_lines());
                 return Ok(Answer::Later(storage::request(
                     "fs.writeFile",
                     json!({"path": REPORT_FILE, "text": report}),
@@ -2025,11 +2161,19 @@ impl Regina {
 
 impl Regina {
     fn needs_hosts(source: &str) -> bool {
-        !matches!(source, "logs" | "clearLogs" | LEGACY_SETTINGS_SOURCE)
+        !matches!(
+            source,
+            "logs"
+                | "clearLogs"
+                | "networkRefresh"
+                | "networkCopy"
+                | "networkOpenLoginUrl"
+                | LEGACY_SETTINGS_SOURCE
+        )
     }
 
     /// On desktop startup, merges any existing app hosts (from legacy `hosts.json`
-    /// + secrets) into `regina-core`'s unified `machines.json` store without data
+    /// and secrets) into `regina-core`'s unified `machines.json` store without data
     /// loss, then reconciles `machines.json` back into `AppCore` so both `rgn` and
     /// the desktop app share the exact same host list.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2211,10 +2355,10 @@ mod clipboard;
 mod terminal;
 pub use terminal::{attach as attach_terminal, detach as detach_terminal, ingest as terminal_ingest, screen_rows as terminal_rows, set_clock as terminal_set_clock, sync as terminal_sync, work as terminal_work};
 
-/// A running host (a phone, a desktop window) answers a terminal's frame; the
-/// bake (on the build machine) must not compile one into the plan, and the
-/// headless Linux host an agent drives draws `TerminalCanvas`'s text rows
-/// instead. A drive with `REGINA_NET_ON_HOST=1` answers it too (`answers_live`).
+// A running host (a phone, a desktop window) answers a terminal's frame; the
+// bake (on the build machine) must not compile one into the plan, and the
+// headless Linux host an agent drives draws `TerminalCanvas`'s text rows
+// instead. A drive with `REGINA_NET_ON_HOST=1` answers it too (`answers_live`).
 
 /// Sessions attached in all before more are warmed ([`Regina::warm_terminals`]); opening a terminal is never refused.
 const WARM_MAX: usize = 24;
@@ -3462,7 +3606,7 @@ impl Regina {
 /// terminal or the switcher, whose first is what they show).
 fn clock_of(source: &str, args: &[Value]) -> Option<f64> {
     match source {
-        "home" | "hosts" | "diagnostics" | "logs" | "coreStatus" | "appUpdate" | "controlInbox" => Some(number(args, 0)),
+        "home" | "hosts" | "diagnostics" | "logs" | "networkStatus" | "coreStatus" | "appUpdate" | "controlInbox" => Some(number(args, 0)),
         "machines" | "worktreeView" | "previousState" | "agentThemeRows" | "telegramLink" | "telegramGeneral" => Some(number(args, 1)),
         "telegramLive" => Some(number(args, 0)),
         "terminal" | "switcher" | "overview" | "tabPicture" | "paneLayout" | "paneFrames" | "gotoList" => Some(number(args, 1)),
@@ -3491,7 +3635,7 @@ impl DataSource for Regina {
     fn grants(&self) -> &str {
         static GRANTS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         GRANTS.get_or_init(|| {
-            "fs.read doc:/\nfs.read app:/data\nfs.write app:/data\nfs.read app:/cache\nfs.write app:/cache\nfs.read app:/tmp\nclipboard.read\nsecret.keep regina-hosts\nsecret.keep regina.hosts\ndevice.camera purpose.camera\ndevice.notifications purpose.notifications".into()
+            "fs.read doc:/\nfs.read app:/data\nfs.write app:/data\nfs.read app:/cache\nfs.write app:/cache\nfs.read app:/tmp\nclipboard.read\nsecret.keep regina-hosts\nsecret.keep regina.hosts\nsecret.keep regina-headscale-auth\ndevice.camera purpose.camera\ndevice.notifications purpose.notifications".into()
         })
     }
 
@@ -3949,7 +4093,7 @@ mod tests {
         let check = r
             .query("checkManual", &[Value::str("studio.local"), Value::str(""), Value::str(fp), Value::str("test-token-0123456789"), Value::str("")])
             .unwrap();
-        assert_eq!(Check::from_value(&check).unwrap().ok, true);
+        assert!(Check::from_value(&check).unwrap().ok);
         // No trust on first use: the form wants the fingerprint.
         let unpinned = Check::from_value(
             &r.query("checkManual", &[Value::str("studio.local"), Value::str(""), Value::str(""), Value::str("test-token-0123456789"), Value::str("")])
@@ -4093,6 +4237,21 @@ mod tests {
         assert!(grants.contains("secret.keep regina-hosts"), "{grants}");
         // The old store is readable once, to move its hosts, and never written.
         assert!(grants.contains("secret.keep regina.hosts"), "{grants}");
+        assert!(grants.contains("secret.keep regina-headscale-auth"), "{grants}");
+    }
+
+    #[test]
+    fn network_sources_validate_urls_and_default_to_embedded() {
+        let mut r = Regina::default();
+        let ok_url = r.query("checkHeadscaleUrl", &[Value::str("https://hs.example.com")]).unwrap();
+        assert_eq!(ok_url.as_str(), Some(""));
+        let bad_url = r.query("checkHeadscaleUrl", &[Value::str("http://public.example.com")]).unwrap();
+        assert!(!bad_url.as_str().unwrap_or_default().is_empty());
+
+        let snap = r.query("networkStatus", &[Value::Number(0.0)]).unwrap();
+        let state = NetworkState::from_value(&snap).unwrap();
+        assert_eq!(state.mode, "embedded");
+        assert_eq!(state.embedded_state, "unconfigured");
     }
 
     /// A Demo Mode terminal on the canvas: the field's typing reaches the

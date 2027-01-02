@@ -128,6 +128,11 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: shared/regina-tsnet/go.mod
+          cache-dependency-path: shared/regina-tsnet/go.sum
+
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}

@@ -2385,6 +2385,12 @@ impl AppCore {
         }
     }
 
+    /// Appends an external diagnostic line (for example drained embedded
+    /// Headscale `tsnet` bridge logs) into the connection log ring buffer.
+    pub fn push_log(&mut self, line: impl Into<String>) {
+        self.log(line);
+    }
+
     pub fn logs(&self) -> Vec<String> {
         self.logs.iter().cloned().collect()
     }
