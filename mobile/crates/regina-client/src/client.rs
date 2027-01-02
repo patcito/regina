@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc as tmpsc;
 
 /// How the client behaves; the defaults suit a phone.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Options {
     /// What `hello` says is connecting (`server.clients`, viewers).
     pub client_name: String,
@@ -56,6 +56,31 @@ pub struct Options {
     pub quic_probe_every: Duration,
     /// Events kept for `history()`.
     pub history_len: usize,
+    /// Optional embedded Headscale userspace mesh dialer (defaults to `None`).
+    pub mesh: Option<Arc<dyn crate::mesh::MeshDialer>>,
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("client_name", &self.client_name)
+            .field("key_datagrams", &self.key_datagrams)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("quic_budget", &self.quic_budget)
+            .field("tcp_budget", &self.tcp_budget)
+            .field("local_budget", &self.local_budget)
+            .field("ssh_budget", &self.ssh_budget)
+            .field("tcp_head_start", &self.tcp_head_start)
+            .field("ssh_delay", &self.ssh_delay)
+            .field("candidate_stagger", &self.candidate_stagger)
+            .field("backoff_initial", &self.backoff_initial)
+            .field("backoff_max", &self.backoff_max)
+            .field("liveness", &self.liveness)
+            .field("quic_probe_every", &self.quic_probe_every)
+            .field("history_len", &self.history_len)
+            .field("mesh", &self.mesh.as_ref().map(|m| if m.is_active() { "active" } else { "inactive" }))
+            .finish()
+    }
 }
 
 impl Default for Options {
@@ -76,6 +101,7 @@ impl Default for Options {
             liveness: Duration::from_secs(45),
             quic_probe_every: Duration::from_secs(120),
             history_len: 500,
+            mesh: None,
         }
     }
 }
@@ -1003,6 +1029,7 @@ async fn supervise(
                 shared.options.key_datagrams,
                 resolve_timeout,
                 since,
+                shared.options.mesh.clone(),
             );
             tokio::pin!(dialing);
             loop {
@@ -1503,6 +1530,7 @@ impl<'a> Session<'a> {
                                 options.key_datagrams,
                                 resolve_timeout,
                                 Instant::now(),
+                                options.mesh.clone(),
                             )
                             .await;
                             strays.abort_all();

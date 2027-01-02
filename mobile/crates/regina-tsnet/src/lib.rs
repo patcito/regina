@@ -15,6 +15,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub mod system_tailscale;
+pub use system_tailscale::{
+    SystemTailscaleStatus, detect_system_tailscale, is_tailnet_host_hint, is_tailnet_ip,
+    is_tailnet_ipv4, is_tailnet_ipv6, is_tunnel_interface_name, parse_tailscale_status_json,
+};
+
 #[cfg(all(not(target_os = "windows"), has_regina_tsnet))]
 mod ffi;
 #[cfg(target_os = "windows")]

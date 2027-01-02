@@ -20,11 +20,13 @@ mod conn;
 pub mod exec;
 pub mod forward;
 pub mod logcat;
+pub mod mesh;
 mod model;
 pub mod pairing;
 pub mod port;
 mod types;
 
 pub use client::{Attached, Client, Options};
+pub use mesh::{MeshDialer, MeshRelay, should_use_mesh};
 pub use model::{LAYOUT_DOC, info as terminal_info, workspaces as group_workspaces};
 pub use types::*;
