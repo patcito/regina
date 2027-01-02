@@ -18,7 +18,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CRATES=(regina-frame regina-vt regina-terminal regina-render regina-client regina-app regina-tray)
+CRATES=(regina-frame regina-vt regina-terminal regina-render regina-client regina-app regina-tray regina-tsnet)
 
 if [ -z "${REGINA_CHECK_MOBILE_INNER:-}" ] && [ -z "${REGINA_NO_SAFEWRAP:-}" ] && command -v safewrap >/dev/null 2>&1; then
   if [ -z "${ZIG:-}" ] && command -v mise >/dev/null 2>&1 && zig_dir="$(mise where zig@0.16.0 2>/dev/null)" && [ -x "${zig_dir}/zig" ]; then

@@ -111,6 +111,8 @@ pub const INDEX: &[SettingEntry] = &[
     e("sounds", "Attention Sounds", "general", "General", "sound audio chime blocked done mp3 bell file"),
     e("core", "This Computer's Core", "general", "General", "regina-core install update start rgn local daemon"),
     e("updates", "Updates", "general", "General", "release version available aur new"),
+    e("network-mode", "Network Mode", "network", "Network", "headscale tailscale network vpn mesh embedded system"),
+    e("headscale", "Embedded Headscale", "network", "Network", "headscale tailscale network vpn mesh control server auth key embedded"),
     e("machines", "Machines", "machines", "Machines", "ssh add remote rgn host reach"),
     e("hosts", "Remote Hosts", "hosts", "Remote Hosts", "servers pair connect machines qr manual"),
     e("appearance", "Appearance", "interface", "Interface", "light dark auto mode system"),
@@ -197,11 +199,27 @@ mod tests {
         // Every page an entry names is a page the settings screen has.
         for s in INDEX {
             assert!(
-                ["general", "hosts", "machines", "interface", "themes", "terminal", "keyboard", "developer", "about"]
+                ["general", "network", "hosts", "machines", "interface", "themes", "terminal", "keyboard", "developer", "about"]
                     .contains(&s.page),
                 "{}",
                 s.id
             );
+        }
+    }
+
+    #[test]
+    fn search_finds_headscale_and_tailscale_network_settings() {
+        let ids = |q: &str| search(q).iter().map(|s| (s.id, s.page)).collect::<Vec<_>>();
+        for q in ["headscale", "tailscale", "vpn", "mesh", "embedded"] {
+            let hits = ids(q);
+            assert!(
+                hits.iter().any(|(id, page)| *id == "headscale" && *page == "network"),
+                "query {q:?} did not match headscale on network page: {hits:?}"
+            );
+        }
+        for q in ["control server", "auth key"] {
+            let hits = ids(q);
+            assert_eq!(hits, vec![("headscale", "network")], "query {q:?}");
         }
     }
 }

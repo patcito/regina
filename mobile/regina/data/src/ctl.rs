@@ -338,7 +338,7 @@ mod tests {
         });
         let mut seen = Vec::new();
         let start = std::time::Instant::now();
-        while seen.len() < 1 && start.elapsed() < std::time::Duration::from_secs(3) {
+        while seen.is_empty() && start.elapsed() < std::time::Duration::from_secs(3) {
             for (seq, name, arg) in poll(&mut core, &hub, &view, vec![]) {
                 hub.ack(seq, json!({"ok": true}));
                 seen.push((name, arg));

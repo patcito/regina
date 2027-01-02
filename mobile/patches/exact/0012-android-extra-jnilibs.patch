@@ -1,0 +1,22 @@
+diff --git a/host/android/app/build.gradle.kts b/host/android/app/build.gradle.kts
+index 1111111..2222222 100644
+--- a/host/android/app/build.gradle.kts
++++ b/host/android/app/build.gradle.kts
+@@ -128,6 +128,8 @@ android {
+     }
+     // The app's Rust library (as libexactcanvas.so) and its assets (the reader copies `app/` out of the APK once).
+     sourceSets["main"].jniLibs.directories.add(out.resolve("rust/jniLibs").path)
++    // Extra native shared libraries staged by the app (e.g. Go c-shared libregina_tsnet.so).
++    appDir.resolve("android/jniLibs").takeIf { it.isDirectory }?.let { sourceSets["main"].jniLibs.directories.add(it.path) }
+     sourceSets["main"].assets.directories.add(out.resolve("rust/assets").path)
+     // The icon and banner agent-android.mjs makes from the manifest's `icons` (LLP 1163 D6).
+     sourceSets["main"].res.directories.add(out.resolve("icons/res").path)
+@@ -464,6 +466,8 @@ android {
+         jniLibs {
+             useLegacyPackaging = gpuModules.isNotEmpty()
+             gpuModules.forEach { keepDebugSymbols += "**/$it" }
++            // Keep pre-stripped 16 KB page-aligned Go c-shared libraries untouched by AGP strip.
++            keepDebugSymbols += "**/libregina_tsnet.so"
+         }
+     }
+     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

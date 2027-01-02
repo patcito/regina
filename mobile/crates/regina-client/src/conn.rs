@@ -7,6 +7,10 @@
 //! a short head start behind QUIC so a dead UDP path costs a fraction of a
 //! second, and the first handshake that completes (`hello` included) wins.
 
+use crate::mesh::{
+    MeshDialer, MeshRelay, SshMeshTarget, is_tailnet_ip, parse_ssh_target_for_mesh,
+    should_fallback_to_mesh_on_dns_err, should_use_mesh,
+};
 use crate::types::{Error, ErrorKind, SshRoute, Transport};
 use regina_wire::hello;
 use serde_json::{Value, json};
@@ -260,6 +264,10 @@ pub(crate) struct One<'a> {
     pub timeout: Duration,
     /// The route of an ssh dial (its `ssh` plans carry nothing else).
     pub ssh: Option<&'a SshRoute>,
+    /// Whether this attempt should dial through `mesh` instead of direct OS sockets.
+    pub use_mesh: bool,
+    /// Optional embedded Headscale userspace mesh dialer.
+    pub mesh: Option<Arc<dyn MeshDialer>>,
 }
 
 /// [`One`] with the whole attempt bounded: a QUIC handshake that hangs (a
@@ -284,19 +292,49 @@ async fn handshake_one(d: &One<'_>) -> Result<Link, Error> {
         Transport::Quic => dial_quic(d).await,
         Transport::TcpTls => dial_tcp(d).await,
         Transport::Local => dial_local(d.name, d.client, d.timeout).await,
-        Transport::Ssh => dial_ssh(d.ssh.expect("an ssh dial carries its route"), d.client, d.timeout).await,
+        Transport::Ssh => {
+            dial_ssh_with_mesh(
+                d.ssh.expect("an ssh dial carries its route"),
+                d.client,
+                d.timeout,
+                None,
+                d.mesh.clone(),
+            )
+            .await
+        }
     }
 }
 
 async fn dial_quic(d: &One<'_>) -> Result<Link, Error> {
-    let remote = d.addr.expect("a QUIC dial has a resolved address");
-    let addr = remote.to_string();
+    let (remote, display_addr, relay_guard): (SocketAddr, String, Option<MeshRelay>) = if d.use_mesh {
+        let mesh = d
+            .mesh
+            .as_ref()
+            .ok_or_else(|| Error::new(ErrorKind::Unreachable, "mesh dialer is not configured"))?;
+        let target = d.addr.map_or_else(|| d.name.to_string(), |a| a.to_string());
+        let target_for_call = target.clone();
+        let mesh = Arc::clone(mesh);
+        let timeout = d.timeout;
+        let relay = tokio::task::spawn_blocking(move || mesh.open_udp_relay(&target_for_call, timeout))
+            .await
+            .map_err(|e| Error::new(ErrorKind::Unreachable, format!("mesh UDP relay task failed for {target}: {e}")))?
+            .map_err(|e| Error::new(ErrorKind::Unreachable, format!("mesh UDP relay to {target}: {e}")))?;
+        let local = relay.local_addr;
+        crate::logcat::info(&format!("QUIC mesh UDP relay opened for {target} -> {local}"));
+        (local, target, Some(relay))
+    } else {
+        let remote = d.addr.expect("a QUIC dial has a resolved address");
+        (remote, remote.to_string(), None)
+    };
+    let addr = display_addr;
     let mut config = regina_wire::quic::client_config(d.pin)
         .map_err(|e| Error::new(ErrorKind::CertMismatch, format!("bad certificate pin: {e}")))?;
     // Notice a dead path (a core that stopped without a word, a lost network)
     // in about 12 s instead of the core's 30.
     config.transport_config(regina_wire::quic::transport_config_with(QUIC_KEEP_ALIVE, QUIC_IDLE));
     let bind = match remote.ip() {
+        IpAddr::V4(ip) if ip.is_loopback() => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        IpAddr::V6(ip) if ip.is_loopback() => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
         IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
     };
@@ -348,15 +386,34 @@ async fn dial_quic(d: &One<'_>) -> Result<Link, Error> {
         hello,
         quic: Some(connection),
         _endpoint: Some(endpoint),
-        guard: None,
+        guard: relay_guard.map(|r| Box::new(r) as Box<dyn std::any::Any + Send>),
         mixed,
         per_channel_streams,
     })
 }
 
 async fn dial_tcp(d: &One<'_>) -> Result<Link, Error> {
-    let remote = d.addr.expect("a TCP dial has a resolved address");
-    let addr = remote.to_string();
+    let (remote, display_addr, relay_guard): (SocketAddr, String, Option<MeshRelay>) = if d.use_mesh {
+        let mesh = d
+            .mesh
+            .as_ref()
+            .ok_or_else(|| Error::new(ErrorKind::Unreachable, "mesh dialer is not configured"))?;
+        let target = d.addr.map_or_else(|| d.name.to_string(), |a| a.to_string());
+        let target_for_call = target.clone();
+        let mesh = Arc::clone(mesh);
+        let timeout = d.timeout;
+        let relay = tokio::task::spawn_blocking(move || mesh.open_tcp_relay(&target_for_call, timeout))
+            .await
+            .map_err(|e| Error::new(ErrorKind::Unreachable, format!("mesh TCP relay task failed for {target}: {e}")))?
+            .map_err(|e| Error::new(ErrorKind::Unreachable, format!("mesh TCP relay to {target}: {e}")))?;
+        let local = relay.local_addr;
+        crate::logcat::info(&format!("TLS-over-TCP mesh relay opened for {target} -> {local}"));
+        (local, target, Some(relay))
+    } else {
+        let remote = d.addr.expect("a TCP dial has a resolved address");
+        (remote, remote.to_string(), None)
+    };
+    let addr = display_addr;
     let tls = regina_wire::pin::tls_client_config(d.pin)
         .map_err(|e| Error::new(ErrorKind::CertMismatch, format!("bad certificate pin: {e}")))?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
@@ -401,7 +458,7 @@ async fn dial_tcp(d: &One<'_>) -> Result<Link, Error> {
         hello,
         quic: None,
         _endpoint: None,
-        guard: None,
+        guard: relay_guard.map(|r| Box::new(r) as Box<dyn std::any::Any + Send>),
         mixed: false,
         per_channel_streams: false,
     })
@@ -664,19 +721,95 @@ async fn child_report(child: &mut tokio::process::Child) -> (Option<i32>, String
     (code, String::from_utf8_lossy(&text).into_owned())
 }
 
+/// `ssh` arguments when connecting through a local loopback TCP mesh relay:
+/// keeps the same BatchMode / timeout / keep-alive / remote-line invariants and
+/// sets `-o HostKeyAlias=<original_host>` so `known_hosts` still verifies the
+/// real host key rather than `127.0.0.1:<relay_port>`.
+pub(crate) fn ssh_mesh_argv(
+    route: &SshRoute,
+    target: &SshMeshTarget,
+    relay_port: u16,
+) -> Result<(String, Vec<String>), Error> {
+    let line = remote_line(route.session.as_deref())?;
+    let dest = match &target.user {
+        Some(user) => format!("{user}@127.0.0.1"),
+        None => "127.0.0.1".to_string(),
+    };
+    let args = vec![
+        "-T".to_string(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=10".into(),
+        "-o".into(),
+        "ServerAliveInterval=15".into(),
+        "-o".into(),
+        "ServerAliveCountMax=4".into(),
+        "-o".into(),
+        format!("HostKeyAlias={}", target.host_key_alias),
+        "-p".into(),
+        relay_port.to_string(),
+        dest,
+        line,
+    ];
+    Ok(("ssh".into(), args))
+}
+
+#[allow(dead_code)]
 pub(crate) async fn dial_ssh(route: &SshRoute, client: &str, timeout: Duration) -> Result<Link, Error> {
-    dial_ssh_with(route, client, timeout, None).await
+    dial_ssh_with_mesh(route, client, timeout, None, None).await
 }
 
 /// [`dial_ssh`] with the program replaced: tests run a stand-in for ssh while
 /// the arguments stay exactly the ones ssh would get.
+#[allow(dead_code)]
 pub(crate) async fn dial_ssh_with(
     route: &SshRoute,
     client: &str,
     timeout: Duration,
     program_override: Option<&str>,
 ) -> Result<Link, Error> {
-    let (program, args) = ssh_argv(route)?;
+    dial_ssh_with_mesh(route, client, timeout, program_override, None).await
+}
+
+/// [`dial_ssh_with`] with optional embedded mesh TCP relay support for explicit
+/// tailnet SSH targets (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`, or
+/// `*.<tailnet_suffix>`).
+pub(crate) async fn dial_ssh_with_mesh(
+    route: &SshRoute,
+    client: &str,
+    timeout: Duration,
+    program_override: Option<&str>,
+    mesh: Option<Arc<dyn MeshDialer>>,
+) -> Result<Link, Error> {
+    let mesh_target = if !route.via {
+        mesh.as_ref().and_then(|m| {
+            parse_ssh_target_for_mesh(&route.target, m.tailnet_suffix().as_deref(), m.is_active())
+        })
+    } else {
+        None
+    };
+
+    let (program, args, relay_guard): (String, Vec<String>, Option<MeshRelay>) =
+        if let (Some(mesh_dialer), Some(target)) = (mesh, mesh_target) {
+            let remote_addr = target.remote_addr.clone();
+            let remote_for_err = remote_addr.clone();
+            let relay = tokio::task::spawn_blocking(move || mesh_dialer.open_tcp_relay(&remote_addr, timeout))
+                .await
+                .map_err(|e| {
+                    Error::new(ErrorKind::Unreachable, format!("mesh SSH relay task failed for {remote_for_err}: {e}"))
+                })?
+                .map_err(|e| Error::new(ErrorKind::Unreachable, format!("mesh SSH relay to {remote_for_err}: {e}")))?;
+            crate::logcat::info(&format!(
+                "SSH mesh TCP relay opened for {} -> {}",
+                target.remote_addr, relay.local_addr
+            ));
+            let (program, args) = ssh_mesh_argv(route, &target, relay.local_addr.port())?;
+            (program, args, Some(relay))
+        } else {
+            let (program, args) = ssh_argv(route)?;
+            (program, args, None)
+        };
     let mut cmd = tokio::process::Command::new(program_override.unwrap_or(&program));
     cmd.args(&args)
         .stdin(std::process::Stdio::piped())
@@ -722,6 +855,10 @@ pub(crate) async fn dial_ssh_with(
                     let _ = tokio::io::copy(&mut err, &mut tokio::io::sink()).await;
                 });
             }
+            let guard: Box<dyn std::any::Any + Send> = match relay_guard {
+                Some(relay) => Box::new((child, relay)),
+                None => Box::new(child),
+            };
             Ok(Link {
                 transport: Transport::Ssh,
                 addr: route.target.clone(),
@@ -731,8 +868,8 @@ pub(crate) async fn dial_ssh_with(
                 hello,
                 quic: None,
                 _endpoint: None,
-                // The child dies with the link: its stdio is the link.
-                guard: Some(Box::new(child)),
+                // The child (and optional mesh TCP relay) die with the link.
+                guard: Some(guard),
                 mixed: false,
                 per_channel_streams: false,
             })
@@ -796,6 +933,7 @@ type Joined = (usize, Tried, Result<Link, Error>);
 /// Failing everything, the reason is the one retrying cannot fix when there is
 /// one (a wrong pin, a refused token), else the preferred attempt's own (QUIC
 /// first, the link's first address first).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn race(
     plans: Vec<Plan>,
     pin: &str,
@@ -804,19 +942,31 @@ pub(crate) async fn race(
     datagrams: bool,
     resolve_timeout: Duration,
     since: Instant,
+    mesh: Option<Arc<dyn MeshDialer>>,
 ) -> (Result<Link, Error>, Vec<Tried>, JoinSet<Joined>) {
     let mut tried: Vec<(usize, Tried)> = Vec::new();
+    let mesh_active = mesh.as_ref().is_some_and(|m| m.is_active());
+    let tailnet_suffix = if mesh_active {
+        mesh.as_ref().and_then(|m| m.tailnet_suffix())
+    } else {
+        None
+    };
     // What each candidate resolves to, in the plan's order: a name with both
     // families is two attempts, and the plan's delay sends both together.
-    // A plan with nothing to resolve (a socket path, an ssh target) is one
-    // attempt with no address.
-    let mut attempts: Vec<(usize, Plan, Option<SocketAddr>)> = Vec::new();
+    // A plan with nothing to resolve (a socket path, an ssh target, or a mesh
+    // target resolved by tsnet MagicDNS) is one attempt with no OS SocketAddr.
+    let mut attempts: Vec<(usize, Plan, Option<SocketAddr>, bool)> = Vec::new();
     // Every candidate is resolved at once: a name whose lookup hangs costs its
     // own budget, not every later candidate's (literal addresses answer at once).
     let mut lookups = JoinSet::new();
     for (at, plan) in plans.into_iter().enumerate() {
         if matches!(plan.transport, Transport::Local | Transport::Ssh) {
-            attempts.push((at, plan, None));
+            attempts.push((at, plan, None, false));
+            continue;
+        }
+        let literal_ip = plan.addr.parse::<SocketAddr>().ok().map(|s| s.ip());
+        if should_use_mesh(&plan.addr, literal_ip, tailnet_suffix.as_deref(), mesh_active) {
+            attempts.push((at, plan, None, true));
             continue;
         }
         lookups.spawn(async move {
@@ -835,6 +985,7 @@ pub(crate) async fn race(
         match found {
             Ok(addrs) => {
                 for addr in addrs {
+                    let use_mesh = mesh_active && is_tailnet_ip(addr.ip());
                     attempts.push((
                         at,
                         Plan {
@@ -845,20 +996,31 @@ pub(crate) async fn race(
                             ssh: plan.ssh.clone(),
                         },
                         Some(addr),
+                        use_mesh,
                     ));
                 }
             }
-            Err(e) => tried.push((
-                at,
-                Tried {
-                    transport: plan.transport,
-                    addr: plan.addr.clone(),
-                    duration: Duration::ZERO,
-                    elapsed: since.elapsed(),
-                    outcome: Outcome::Failed,
-                    error: Some(e),
-                },
-            )),
+            Err(e) => {
+                if should_fallback_to_mesh_on_dns_err(&plan.addr, mesh_active) {
+                    crate::logcat::info(&format!(
+                        "OS DNS failed for {} ({e}); falling back to embedded mesh",
+                        plan.addr
+                    ));
+                    attempts.push((at, plan, None, true));
+                } else {
+                    tried.push((
+                        at,
+                        Tried {
+                            transport: plan.transport,
+                            addr: plan.addr.clone(),
+                            duration: Duration::ZERO,
+                            elapsed: since.elapsed(),
+                            outcome: Outcome::Failed,
+                            error: Some(e),
+                        },
+                    ));
+                }
+            }
         }
     }
     if attempts.is_empty() {
@@ -868,15 +1030,15 @@ pub(crate) async fn race(
     // Set when one attempt wins: an attempt still waiting for its head start or
     // its stagger does not dial a core something already reached.
     let won = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    for (at, plan, addr) in attempts {
+    for (at, plan, addr, use_mesh) in attempts {
         let (pin, token, client) = (pin.to_owned(), token.to_owned(), client.to_owned());
         let won = won.clone();
+        let mesh = mesh.clone();
         tasks.spawn(async move {
             if !plan.delay.is_zero() {
                 tokio::time::sleep(plan.delay).await;
             }
-            // A local socket and an ssh target are their own address: no
-            // resolution, and the log says the path or the target.
+            // A local socket, an ssh target, and a mesh target name themselves.
             let name = addr.map_or_else(|| plan.addr.clone(), |a| a.to_string());
             if won.load(std::sync::atomic::Ordering::Relaxed) {
                 let t = Tried {
@@ -901,6 +1063,8 @@ pub(crate) async fn race(
                 datagrams,
                 timeout: plan.timeout,
                 ssh: plan.ssh.as_ref(),
+                use_mesh,
+                mesh,
             };
             let r = try_one(&one).await;
             let mut link = match r {
@@ -1438,5 +1602,318 @@ mod tests {
                 .expect("nothing to connect to");
         assert_eq!(e.kind, ErrorKind::Rpc("core_missing".into()));
         assert_eq!(e.message, "regina-core is not installed on can@rohan");
+    }
+
+    // --- Embedded mesh routing tests ---------------------------------------
+
+    fn test_tls_server() -> (String, rustls::ServerConfig) {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let cert = rcgen::CertificateParams::new(vec![regina_wire::SERVER_NAME.into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let pin = regina_wire::pin::cert_sha256_hex(cert.der());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                    key.serialize_der(),
+                )),
+            )
+            .unwrap();
+        tls.alpn_protocols = vec![regina_wire::ALPN.to_vec()];
+        (pin, tls)
+    }
+
+    async fn read_auth_and_hello(r: &mut (impl tokio::io::AsyncRead + Unpin)) -> (String, Vec<u8>) {
+        let mut head = [0u8; 16];
+        r.read_exact(&mut head).await.expect("auth header");
+        assert_eq!(&head[..12], regina_wire::auth::AUTH_MAGIC);
+        let len = u32::from_le_bytes(head[12..16].try_into().unwrap()) as usize;
+        let mut tok = vec![0u8; len];
+        r.read_exact(&mut tok).await.expect("auth token");
+        let mut line = Vec::new();
+        let mut b = [0u8; 1];
+        while b[0] != b'\n' {
+            r.read_exact(&mut b).await.expect("hello byte");
+            line.push(b[0]);
+        }
+        (String::from_utf8(tok).unwrap(), line)
+    }
+
+    struct MockMesh {
+        active: bool,
+        suffix: Option<String>,
+        udp_target: Option<SocketAddr>,
+        tcp_target: Option<SocketAddr>,
+        udp_calls: std::sync::Mutex<Vec<String>>,
+        tcp_calls: std::sync::Mutex<Vec<String>>,
+        open_relays: Arc<std::sync::atomic::AtomicUsize>,
+        dropped_relays: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl MockMesh {
+        fn new(active: bool, suffix: Option<&str>, udp_target: Option<SocketAddr>, tcp_target: Option<SocketAddr>) -> Arc<Self> {
+            Arc::new(Self {
+                active,
+                suffix: suffix.map(str::to_string),
+                udp_target,
+                tcp_target,
+                udp_calls: std::sync::Mutex::new(Vec::new()),
+                tcp_calls: std::sync::Mutex::new(Vec::new()),
+                open_relays: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                dropped_relays: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            })
+        }
+
+        fn make_relay(&self, local_addr: SocketAddr) -> MeshRelay {
+            self.open_relays.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let open = Arc::clone(&self.open_relays);
+            let dropped = Arc::clone(&self.dropped_relays);
+            MeshRelay::with_drop(local_addr, move || {
+                open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                dropped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        }
+    }
+
+    impl MeshDialer for MockMesh {
+        fn is_active(&self) -> bool {
+            self.active
+        }
+
+        fn tailnet_suffix(&self) -> Option<String> {
+            self.suffix.clone()
+        }
+
+        fn open_udp_relay(&self, remote_addr: &str, _timeout: Duration) -> Result<MeshRelay, String> {
+            self.udp_calls.lock().unwrap().push(remote_addr.to_string());
+            let addr = self.udp_target.ok_or_else(|| "no mock udp target".to_string())?;
+            Ok(self.make_relay(addr))
+        }
+
+        fn open_tcp_relay(&self, remote_addr: &str, _timeout: Duration) -> Result<MeshRelay, String> {
+            self.tcp_calls.lock().unwrap().push(remote_addr.to_string());
+            let addr = self.tcp_target.ok_or_else(|| "no mock tcp target".to_string())?;
+            Ok(self.make_relay(addr))
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_quic_routes_via_mesh_relay_and_drops_guard_on_close() {
+        let (pin, tls) = test_tls_server();
+        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        server_cfg.transport_config(regina_wire::quic::transport_config());
+        let endpoint = quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = endpoint.local_addr().unwrap();
+
+        let token = "mesh-quic-token-0123456789abcdef";
+        let reply = framed_reply();
+        let server = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.expect("incoming quic");
+            let conn = incoming.await.expect("quic handshake");
+            let (mut send, mut recv) = conn.accept_bi().await.expect("bi stream");
+            let (got_tok, _) = read_auth_and_hello(&mut recv).await;
+            assert_eq!(got_tok, token);
+            send.write_all(reply.as_bytes()).await.unwrap();
+            send.flush().await.unwrap();
+            // Keep stream open until client drops.
+            let mut buf = [0u8; 16];
+            let _ = recv.read(&mut buf).await;
+        });
+
+        let mesh = MockMesh::new(true, Some("tail.internal"), Some(server_addr), None);
+        let plans = vec![Plan {
+            delay: Duration::ZERO,
+            transport: Transport::Quic,
+            addr: "100.64.0.7:4433".into(),
+            timeout: Duration::from_secs(5),
+            ssh: None,
+        }];
+        let (res, _, mut strays) = race(
+            plans,
+            &pin,
+            token,
+            "test-client",
+            true,
+            Duration::from_secs(2),
+            Instant::now(),
+            Some(mesh.clone()),
+        )
+        .await;
+        strays.abort_all();
+
+        let link = res.expect("QUIC via mesh relay should connect");
+        assert_eq!(link.transport, Transport::Quic);
+        assert_eq!(link.addr, "100.64.0.7:4433");
+        assert_eq!(link.hello["framed"], true);
+        assert_eq!(*mesh.udp_calls.lock().unwrap(), vec!["100.64.0.7:4433".to_string()]);
+        assert_eq!(mesh.open_relays.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(mesh.dropped_relays.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        drop(link);
+        assert_eq!(mesh.open_relays.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(mesh.dropped_relays.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dial_tcp_routes_via_mesh_relay_and_falls_back_on_os_dns_failure() {
+        let (pin, tls) = test_tls_server();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+
+        let token = "mesh-tcp-token-0123456789abcdef";
+        let reply = framed_reply();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(sock).await.unwrap();
+            let (got_tok, _) = read_auth_and_hello(&mut stream).await;
+            assert_eq!(got_tok, token);
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut buf = [0u8; 16];
+            let _ = stream.read(&mut buf).await;
+        });
+
+        // Custom Headscale MagicDNS domain not in tailnet_suffix: OS DNS fails
+        // and race() automatically falls back to the active mesh dialer!
+        let mesh = MockMesh::new(true, None, None, Some(server_addr));
+        let plans = vec![Plan {
+            delay: Duration::ZERO,
+            transport: Transport::TcpTls,
+            addr: "devbox.nonexistent.headscale.invalid:4433".into(),
+            timeout: Duration::from_secs(5),
+            ssh: None,
+        }];
+        let (res, _, mut strays) = race(
+            plans,
+            &pin,
+            token,
+            "test-client",
+            false,
+            Duration::from_secs(2),
+            Instant::now(),
+            Some(mesh.clone()),
+        )
+        .await;
+        strays.abort_all();
+
+        let link = res.expect("TCP via mesh fallback should connect");
+        assert_eq!(link.transport, Transport::TcpTls);
+        assert_eq!(link.addr, "devbox.nonexistent.headscale.invalid:4433");
+        assert_eq!(
+            *mesh.tcp_calls.lock().unwrap(),
+            vec!["devbox.nonexistent.headscale.invalid:4433".to_string()]
+        );
+        assert_eq!(mesh.open_relays.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        drop(link);
+        assert_eq!(mesh.open_relays.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(mesh.dropped_relays.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn inactive_mesh_bypasses_relay_and_dials_os_directly() {
+        let (pin, tls) = test_tls_server();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+
+        let token = "direct-tcp-token-0123456789abcdef";
+        let reply = framed_reply();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(sock).await.unwrap();
+            let (got_tok, _) = read_auth_and_hello(&mut stream).await;
+            assert_eq!(got_tok, token);
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut buf = [0u8; 16];
+            let _ = stream.read(&mut buf).await;
+        });
+
+        let mesh = MockMesh::new(false, Some("tail.internal"), Some(server_addr), Some(server_addr));
+        let plans = vec![Plan {
+            delay: Duration::ZERO,
+            transport: Transport::TcpTls,
+            addr: server_addr.to_string(),
+            timeout: Duration::from_secs(5),
+            ssh: None,
+        }];
+        let (res, _, mut strays) = race(
+            plans,
+            &pin,
+            token,
+            "test-client",
+            false,
+            Duration::from_secs(2),
+            Instant::now(),
+            Some(mesh.clone()),
+        )
+        .await;
+        strays.abort_all();
+
+        let link = res.expect("direct OS dial should succeed when mesh is inactive");
+        assert!(link.guard.is_none(), "no mesh relay guard for direct OS dial");
+        assert!(mesh.tcp_calls.lock().unwrap().is_empty());
+        assert!(mesh.udp_calls.lock().unwrap().is_empty());
+        drop(link);
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_tailnet_target_routes_via_mesh_with_host_key_alias_and_drops_relay() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("ssh-mesh");
+        let args_log = dir.join("args.txt");
+        let script = dir.join("fake-ssh-mesh");
+        let reply = framed_reply().trim_end().to_string();
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nread hello\nprintf '%s\\n' '{reply}'\ncat\n",
+            args_log.display()
+        );
+        let mut f = std::fs::File::create(&script).unwrap();
+        f.write_all(body.as_bytes()).unwrap();
+        drop(f);
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let relay_addr: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let mesh = MockMesh::new(true, None, None, Some(relay_addr));
+        let link = dial_ssh_with_mesh(
+            &route("alice@100.64.0.5"),
+            "test-client",
+            Duration::from_secs(10),
+            Some(script.to_str().unwrap()),
+            Some(mesh.clone()),
+        )
+        .await
+        .expect("ssh via mesh relay should connect");
+
+        assert_eq!(link.transport, Transport::Ssh);
+        assert_eq!(link.addr, "alice@100.64.0.5");
+        assert_eq!(*mesh.tcp_calls.lock().unwrap(), vec!["100.64.0.5:22".to_string()]);
+        assert_eq!(mesh.open_relays.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let passed = std::fs::read_to_string(&args_log).unwrap();
+        let lines: Vec<&str> = passed.lines().collect();
+        assert!(lines.contains(&"HostKeyAlias=100.64.0.5"), "missing HostKeyAlias: {lines:?}");
+        assert!(lines.contains(&"-p"), "missing -p: {lines:?}");
+        assert!(lines.contains(&"41234"), "missing relay port: {lines:?}");
+        assert!(lines.contains(&"alice@127.0.0.1"), "missing loopback dest: {lines:?}");
+
+        drop(link);
+        assert_eq!(mesh.open_relays.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(mesh.dropped_relays.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

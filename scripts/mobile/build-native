@@ -109,14 +109,20 @@ if [ "$PLATFORM" = android ] && [ -n "${REGINA_ANDROID_HOME:-}" ] && use_safewra
 fi
 
 lib_targets=(host)
+tsnet_targets=(linux-x86_64)
 case "$PLATFORM" in
   android)
     lib_targets+=(android-arm64)
-    case ",$ABIS," in *,x86_64,*) lib_targets+=(android-x86_64) ;; esac
+    tsnet_targets+=(android-arm64)
+    case ",$ABIS," in *,x86_64,*) lib_targets+=(android-x86_64); tsnet_targets+=(android-x86_64) ;; esac
     ;;
-  ios) lib_targets+=(ios-arm64) ;;
+  ios)
+    lib_targets+=(ios-arm64)
+    tsnet_targets+=(ios-arm64)
+    ;;
 esac
 libs_csv="$(IFS=,; echo "${lib_targets[*]}")"
+tsnet_csv="$(IFS=,; echo "${tsnet_targets[*]}")"
 
 # Fix the build number in this shell (it is exported to the build too).
 build_number >/dev/null
@@ -142,6 +148,8 @@ esac
 if [ "$DRY_RUN" = 1 ]; then
   echo "dry-run: lock $BUILD_LOCK, need ${MIN_FREE_GB} GB free"
   [ "$LIBS" = 1 ] && echo "dry-run: scripts/build-mobile-libs.sh --target $libs_csv (when not built)"
+  [ "$LIBS" = 1 ] && echo "dry-run: scripts/build-tsnet-libs.sh --target $tsnet_csv (when missing or stale)"
+  [ "$PLATFORM" = android ] && echo "dry-run: stage mobile/libs/android-<abi>/lib/libregina_tsnet.so into mobile/regina/android/jniLibs/<abi>/"
   if [ "$PLATFORM" = android ] && [ "$set_keys" = 0 ] && [ "$BUNDLE" = 0 ]; then
     echo "dry-run: sign with this machine's local key $(local_key_path) (made when missing)"
   fi
@@ -165,6 +173,30 @@ if [ "$LIBS" = 1 ] && ! "$ROOT/scripts/build-mobile-libs.sh" --verify-only --tar
     GHOSTTY_APPLE_SDK="$EXACT_APPLE_SDK" "$ROOT/scripts/build-mobile-libs.sh" --stage-sdk-only --target ios-arm64
   fi
   in_mobile ZIG ANDROID_HOME ANDROID_NDK_HOME -- ../scripts/build-mobile-libs.sh --target "$libs_csv"
+fi
+if [ "$LIBS" = 1 ] && ! "$ROOT/scripts/build-tsnet-libs.sh" --verify-only --target "$tsnet_csv" >/dev/null 2>&1; then
+  note "building libregina_tsnet for $tsnet_csv"
+  "$ROOT/scripts/build-tsnet-libs.sh" --strict --target "$tsnet_csv"
+fi
+if [ "$PLATFORM" = android ]; then
+  # Stage Go c-shared libregina_tsnet.so into mobile/regina/android/jniLibs/<abi>/
+  # so Gradle packages it alongside libexactcanvas.so in the APK/AAB.
+  jni_root="$APP_DIR/android/jniLibs"
+  rm -rf "$jni_root"
+  stage_abis="${ABIS:-arm64-v8a}"
+  IFS=, read -r -a abi_list <<<"$stage_abis"
+  for abi in "${abi_list[@]}"; do
+    case "$abi" in
+      arm64-v8a) tsnet_slice="android-arm64" ;;
+      x86_64) tsnet_slice="android-x86_64" ;;
+      *) continue ;;
+    esac
+    src_so="$MOBILE/libs/$tsnet_slice/lib/libregina_tsnet.so"
+    [ -f "$src_so" ] || die "missing $src_so (run scripts/build-tsnet-libs.sh --target $tsnet_slice)"
+    mkdir -p "$jni_root/$abi"
+    cp -f "$src_so" "$jni_root/$abi/libregina_tsnet.so"
+    note "staged $src_so -> $jni_root/$abi/libregina_tsnet.so"
+  done
 fi
 if [ "$PREFLIGHT" = 1 ]; then
   REGINA_LOCK_HELD=1 "$ROOT/scripts/mobile/preflight" --platform "$PLATFORM" || die "preflight failed (above); nothing was built"

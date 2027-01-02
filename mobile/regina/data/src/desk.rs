@@ -649,6 +649,25 @@ pub fn palette(map: &keymap::Keymap, query: &str) -> Vec<Cmd> {
     rows
 }
 
+fn layout_view(e: &regina_app::layouts::Effective) -> Value {
+    let v = regina_app::layouts::view(e);
+    LayoutView {
+        name: v.name,
+        sidebar_shown: v.sidebar_shown,
+        sidebar_px: v.sidebar_px,
+        tabs_shown: v.tabs_shown,
+        tabs_vertical: v.tabs_vertical,
+        tabs_px: v.tabs_px,
+        agents_share: v.agents_share,
+        theme_light: v.theme_light,
+        theme_dark: v.theme_dark,
+        font_size: v.font_size,
+        unsupported: v.unsupported.join(", "),
+        problem: v.problem,
+    }
+    .to_value()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,13 +779,13 @@ mod tests {
             let first = at(&ask("keysRev", &[Value::Number(1000.0)]), 0).clone();
             assert_ne!(first.as_str(), Some("none"));
             assert!(dir.join("keys.json").exists(), "the defaults are written on the first read");
-            let Value::List(rows) = ask("keymap", &[first.clone()]) else { panic!() };
+            let Value::List(rows) = ask("keymap", std::slice::from_ref(&first)) else { panic!() };
             assert!(rows.len() > 60);
             // A hand edit changes the revision and the table.
             std::fs::write(dir.join("keys.json"), r#"{"global": {"ctrl-j": "app.palette"}}"#).unwrap();
             let second = at(&ask("keysRev", &[Value::Number(2000.0)]), 0).clone();
             assert_ne!(first, second);
-            let Value::List(rows) = ask("keymap", &[second.clone()]) else { panic!() };
+            let Value::List(rows) = ask("keymap", std::slice::from_ref(&second)) else { panic!() };
             assert_eq!(rows.len(), 2, "the edit, and the escape hatch the app always keeps");
             // The escape hatch sets the edit aside and restores the defaults.
             assert_eq!(at(&ask("keysReset", &[]), 0).as_bool(), Some(true));
@@ -876,23 +895,4 @@ mod tests {
         let float = rows.iter().find(|b| b.section == "global" && b.chord == "ctrl-shift-k").unwrap();
         assert!(!float.ready);
     }
-}
-
-fn layout_view(e: &regina_app::layouts::Effective) -> Value {
-    let v = regina_app::layouts::view(e);
-    LayoutView {
-        name: v.name,
-        sidebar_shown: v.sidebar_shown,
-        sidebar_px: v.sidebar_px,
-        tabs_shown: v.tabs_shown,
-        tabs_vertical: v.tabs_vertical,
-        tabs_px: v.tabs_px,
-        agents_share: v.agents_share,
-        theme_light: v.theme_light,
-        theme_dark: v.theme_dark,
-        font_size: v.font_size,
-        unsupported: v.unsupported.join(", "),
-        problem: v.problem,
-    }
-    .to_value()
 }

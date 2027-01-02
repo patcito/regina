@@ -263,6 +263,17 @@ impl Network {
         }
     }
 
+    /// Creates a network wired with an optional userspace mesh dialer.
+    pub fn with_mesh(mut options: Options, mesh: Arc<dyn crate::mesh::MeshDialer>) -> Network {
+        options.mesh = Some(mesh);
+        Network::new(options)
+    }
+
+    /// Updates the mesh dialer used for subsequent connections.
+    pub fn set_mesh(&mut self, mesh: Option<Arc<dyn crate::mesh::MeshDialer>>) {
+        self.options.mesh = mesh;
+    }
+
     /// Called (from a network thread) whenever events are waiting.
     pub fn set_waker(&self, waker: impl Fn(Wake) + Send + Sync + 'static) {
         *self.shared.waker.lock().unwrap() = Some(Arc::new(waker));

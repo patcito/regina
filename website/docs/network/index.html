@@ -23,12 +23,24 @@
       <div class="docs-content">
         <section id="choose">
           <h2>Choose your private network</h2>
-          <p>Tailscale and Headscale provide the network between your devices. Regina Core runs the terminal sessions on the machines you choose. Both approaches use the Tailscale client on desktops, servers, and phones.</p>
+          <p>Tailscale and Headscale provide the network between your devices. Regina Core runs the terminal sessions on the machines you choose. On the viewing device (desktop or mobile), you can use Regina's <a href="#embedded-headscale">built-in Headscale client</a> with no separate VPN app installed, or use a system Tailscale installation.</p>
           <ul>
-            <li><a href="#tailscale">Tailscale</a> uses Tailscale’s hosted control plane. Sign your devices into the same tailnet.</li>
-            <li><a href="#headscale">Headscale</a> is a self-hosted control plane for Tailscale clients. Point every participant at the same Headscale server.</li>
+            <li><a href="#embedded-headscale">Built-in Headscale client</a> (default on first launch) connects directly to your self-hosted Headscale server inside Regina, without installing the Tailscale app or requesting OS VPN permissions.</li>
+            <li><a href="#tailscale">System Tailscale</a> uses an existing Tailscale installation on your device, connected to Tailscale's hosted control plane or a self-hosted Headscale server.</li>
+            <li><a href="#headscale">Headscale server setup</a> covers enrolling Linux hosts and deploying your own coordination server.</li>
           </ul>
           <p>Install Regina Core under the account that owns the remote terminals. Install the desktop or mobile app on the viewing device. QUIC uses UDP between those devices. The control server handles membership and coordination. A DERP relay may carry traffic when peers cannot take a direct network path.</p>
+        </section>
+        <section id="embedded-headscale">
+          <h2>Built-in Headscale client (no Tailscale app needed)</h2>
+          <p>Regina includes an embedded userspace Headscale client on Linux, macOS, Windows, Android, and iOS. On first use, Regina defaults to <strong>Embedded Headscale</strong> mode so you can connect straight to a self-hosted Headscale server from <strong>Settings &rsaquo; Network</strong> without installing the standalone Tailscale app.</p>
+          <ol>
+            <li>Open <strong>Settings &rsaquo; Network</strong> (or tap <strong>Set Up</strong> on the empty Home screen or Connect sheet).</li>
+            <li>Enter your <strong>Headscale Server URL</strong> (for example <code>https://headscale.example.com</code>) and an optional device name.</li>
+            <li>Optionally paste a Headscale pre-auth key, or leave it blank to sign in through the browser. Pre-auth keys are stored only in your device's OS Keychain or Keystore and are never written to plain settings files or logs.</li>
+            <li>Tap <strong>Connect &amp; Sign In</strong> (or <strong>Connect with Key</strong>). For interactive sign-in, tap <strong>Open Sign-In Page</strong> to approve the device in Headscale; Regina connects automatically once approved and displays its assigned tailnet IPv4 address.</li>
+          </ol>
+          <p>If System Tailscale is already running on your device while Built-in Headscale is not yet configured, Regina continues to reach your existing tailnet hosts over the system route and offers a one-tap option to switch to <strong>System Tailscale</strong> mode. Switching to System Tailscale stops the embedded client immediately so it uses zero background memory.</p>
         </section>
         <section id="tailscale">
           <h2>Set up with Tailscale</h2>

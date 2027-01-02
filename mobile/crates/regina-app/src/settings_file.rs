@@ -280,6 +280,66 @@ pub fn typing_trace(dir: &Path) -> (String, String, bool) {
     (mode, label, object.get("typing_trace_text").and_then(Value::as_bool).unwrap_or(false))
 }
 
+/// Reads persisted network mode and non-secret Headscale preferences from
+/// `settings.json` in `dir`. Missing file or missing keys default cleanly to
+/// [`crate::network::NetworkMode::Embedded`]. Never panics.
+pub fn load_network_prefs(dir: &Path) -> crate::network::NetworkPrefs {
+    let mut out = crate::network::NetworkPrefs::default();
+    let Ok(text) = std::fs::read_to_string(path(dir)) else {
+        return out;
+    };
+    let Ok(Value::Object(object)) = serde_json::from_str::<Value>(&text) else {
+        return out;
+    };
+    if let Some(mode) = object
+        .get("network_mode")
+        .and_then(Value::as_str)
+        .and_then(crate::network::NetworkMode::parse)
+    {
+        out.network_mode = mode;
+    }
+    if let Some(hs) = object.get("headscale").and_then(Value::as_object) {
+        if let Some(url) = hs.get("control_url").and_then(Value::as_str) {
+            out.headscale.control_url = url.trim().to_string();
+        }
+        if let Some(host) = hs.get("hostname").and_then(Value::as_str) {
+            out.headscale.hostname = host.trim().to_string();
+        }
+        if let Some(has_key) = hs.get("has_auth_key").and_then(Value::as_bool) {
+            out.headscale.has_auth_key = has_key;
+        }
+    }
+    out
+}
+
+/// Persists `prefs` (`network_mode` and non-secret `headscale` fields) into
+/// `settings.json` in `dir`, preserving every other key in the file.
+///
+/// Pre-auth key material is never written here.
+pub fn save_network_prefs(dir: &Path, prefs: &crate::network::NetworkPrefs) -> Result<bool, String> {
+    let file = path(dir);
+    let mut object = match std::fs::read_to_string(&file) {
+        Ok(text) => usable_object(&file, &text)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(e) => return Err(format!("{} cannot be read: {e}", file.display())),
+    };
+    let current = load_network_prefs(dir);
+    let has_keys = object.contains_key("network_mode") || object.contains_key("headscale");
+    if current == *prefs && (has_keys || *prefs == crate::network::NetworkPrefs::default()) {
+        return Ok(false);
+    }
+    object.insert("network_mode".into(), Value::from(prefs.network_mode.as_str()));
+    let mut hs = Map::new();
+    hs.insert("control_url".into(), Value::from(prefs.headscale.control_url.trim()));
+    hs.insert("hostname".into(), Value::from(prefs.headscale.hostname.trim()));
+    hs.insert("has_auth_key".into(), Value::from(prefs.headscale.has_auth_key));
+    object.insert("headscale".into(), Value::Object(hs));
+    let text = serde_json::to_string_pretty(&Value::Object(object))
+        .map_err(|e| format!("settings.json cannot be written: {e}"))?;
+    write_atomic(&file, format!("{text}\n").as_bytes())?;
+    Ok(true)
+}
+
 /// Writes `prefs` into settings.json in `dir`, changing only what differs from
 /// what the file already means, and leaving every other key as it was. Returns
 /// whether it wrote. A file that exists but is not a JSON object is never
@@ -1138,5 +1198,48 @@ mod pair_tests {
         assert_eq!(v["colors"]["selection"], "#264f78");
         let back = load(&d).prefs;
         assert_eq!((back.theme_light.as_str(), back.theme_dark.as_str()), ("paper", "nord"));
+    }
+
+    #[test]
+    fn network_prefs_default_to_embedded_and_preserve_other_settings_keys() {
+        let d = home("network");
+        // Missing file -> Embedded default.
+        let initial = load_network_prefs(&d);
+        assert_eq!(initial.network_mode, crate::network::NetworkMode::Embedded);
+        assert!(!initial.headscale.is_configured());
+
+        // Older settings.json without network_mode -> Embedded default.
+        std::fs::write(path(&d), r#"{"font_size":15,"zoom":1.2}"#).unwrap();
+        let legacy = load_network_prefs(&d);
+        assert_eq!(legacy.network_mode, crate::network::NetworkMode::Embedded);
+
+        // Save network prefs -> preserves font_size & zoom, stores only non-secret Headscale fields.
+        let updated = crate::network::NetworkPrefs {
+            network_mode: crate::network::NetworkMode::System,
+            headscale: crate::network::HeadscalePrefs {
+                control_url: "https://hs.example.com".into(),
+                hostname: "my-laptop".into(),
+                has_auth_key: true,
+            },
+        };
+        assert_eq!(save_network_prefs(&d, &updated), Ok(true));
+        // Second identical save is a no-op.
+        assert_eq!(save_network_prefs(&d, &updated), Ok(false));
+
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(path(&d)).unwrap()).unwrap();
+        assert_eq!(v["font_size"], 15);
+        assert_eq!(v["zoom"], 1.2);
+        assert_eq!(v["network_mode"], "system");
+        assert_eq!(v["headscale"]["control_url"], "https://hs.example.com");
+        assert_eq!(v["headscale"]["hostname"], "my-laptop");
+        assert_eq!(v["headscale"]["has_auth_key"], true);
+        assert!(v["headscale"].get("auth_key").is_none());
+
+        // Saving regular Prefs keeps network_mode and headscale intact!
+        let mut p = load(&d).prefs;
+        p.font_size = 16.0;
+        assert_eq!(save(&d, &p), Ok(true));
+        let reloaded = load_network_prefs(&d);
+        assert_eq!(reloaded, updated);
     }
 }

@@ -169,7 +169,7 @@ pub fn status() -> (CoreInfo, Job) {
     let start = {
         let mut s = state();
         let keep = if s.info.found { STALE } else { STALE_NONE };
-        let old = s.refreshed.map_or(true, |at| at.elapsed() > keep);
+        let old = s.refreshed.is_none_or(|at| at.elapsed() > keep);
         let start = old && !s.refreshing;
         if start {
             s.refreshing = true;
@@ -367,7 +367,7 @@ pub fn update() -> UpdateInfo {
     }
     let start = {
         let mut s = UPDATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let old = s.at.map_or(true, |at| at.elapsed() > UPDATE_EVERY);
+        let old = s.at.is_none_or(|at| at.elapsed() > UPDATE_EVERY);
         let start = old && !s.checking;
         if start {
             s.checking = true;

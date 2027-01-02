@@ -864,7 +864,35 @@ shape LegacySettings
   predictionUnderline: string
   optionAsAlt: string
 
-fn pageTitle(p: string): string = p == "general" ? "General" : p == "hosts" ? "Remote Hosts" : p == "machines" ? "Machines" : p == "interface" ? "Interface" : p == "themes" ? "Themes" : p == "terminal" ? "Terminal" : p == "keyboard" ? "Keyboard" : p == "developer" ? "Developer" : p == "logs" ? "Connection Log" : p == "about" ? "About" : p == "licenses" ? "Licenses" : "Settings"
+shape NetworkState
+  mode: string
+  embeddedAvailable: bool
+  embeddedConfigured: bool
+  embeddedState: string
+  embeddedStateLabel: string
+  embeddedIpv4: string
+  embeddedIpv6: string
+  embeddedMagicDns: string
+  embeddedBrowseUrl: string
+  embeddedDerp: string
+  embeddedError: string
+  controlUrl: string
+  hostname: string
+  defaultHostname: string
+  hasAuthKey: bool
+  systemDetected: bool
+  systemRunning: bool
+  systemIpv4: string
+  systemMagicDns: string
+  summaryLabel: string
+  summaryShort: string
+  summaryTone: string
+  needsSetup: bool
+  showSystemSwitchHint: bool
+  tailnetUnreachable: bool
+  activeTailnetIp: string
+
+fn pageTitle(p: string): string = p == "general" ? "General" : p == "hosts" ? "Remote Hosts" : p == "network" ? "Network" : p == "machines" ? "Machines" : p == "interface" ? "Interface" : p == "themes" ? "Themes" : p == "terminal" ? "Terminal" : p == "keyboard" ? "Keyboard" : p == "developer" ? "Developer" : p == "logs" ? "Connection Log" : p == "about" ? "About" : p == "licenses" ? "Licenses" : "Settings"
 // The settings routes (a window of their own on the desktop: a section list beside one page, with a Close).
 fn isSettingsRoute(n: string): bool = n == "settings" or n == "page" or n == "host"
 // The section a page belongs to in the list beside it (a sub-page lights its parent).
@@ -1276,6 +1304,16 @@ component Regina
   state wsCanUp = false
   state wsCanDown = false
   state notedSeq = 0
+  // Settings > Network form state (pre-auth key is never persisted in contract state or plain JSON).
+  state netUrl = ""
+  state netHost = ""
+  state netAuthKey = ""
+  state netClearKey = false
+  state netUrlTouched = false
+  state netHostTouched = false
+  state netErr = ""
+  state netNote = ""
+  state tailnetHintDismissed = false
 
   resource time = exactTime() as shape Time
   // The device's keyboard inset: the button's latch, and nothing else.
@@ -1309,6 +1347,8 @@ component Regina
   resource sw = switcher(switcherHost, now, demoMode, themeNow, cardOrder, themeScopes) when onSwitcher as shape Switcher else empty() transient
   resource diag = diagnostics(now, demoMode) when onPage == "developer" as shape Diag[] else empty() transient
   resource logLines = logs(now) when onPage == "logs" as shape string[] else empty() transient
+  resource net = networkStatus(now) when now > 0 as shape NetworkState else empty(mode="embedded", embeddedAvailable=false, embeddedConfigured=false, embeddedState="unconfigured", embeddedStateLabel="Not set up", embeddedIpv4="", embeddedIpv6="", embeddedMagicDns="", embeddedBrowseUrl="", embeddedDerp="", embeddedError="", controlUrl="", hostname="", defaultHostname="regina-device", hasAuthKey=false, systemDetected=false, systemRunning=false, systemIpv4="", systemMagicDns="", summaryLabel="Built-in Headscale · Set up", summaryShort="Set up", summaryTone="muted", needsSetup=false, showSystemSwitchHint=false, tailnetUnreachable=false, activeTailnetIp="") transient
+  resource netUrlErr = checkHeadscaleUrl(netUrlDraft) as shape string else empty()
   // The desktop's files: keys.json and settings.json in the app's folder (regina-app's, so an old install's keep working).
   // The shown layout file (layouts/<name>.json and the person's clicks): what it says about the sidebar and the tab bar.
   resource lay = layoutView(now) when desktop and now > 0 as shape LayoutView else empty(name="main", sidebarShown=true, sidebarPx=268, tabsShown=true, tabsVertical=false, tabsPx=0, themeLight="", themeDark="", fontSize=0, unsupported="", problem="")
@@ -1405,6 +1445,9 @@ component Regina
   mutation asked as shape NotificationStatus refreshes permission
   mutation opened as shape MediaStream then arm
   mutation stopped as shape MediaStreamTrack
+  mutation netDid as shape Reply refreshes net, home, hostList then afterNetDid
+  mutation netLoginOpened as shape Reply then afterNetLoginOpen
+  mutation netCopied as shape Reply then afterNetCopy
 
   derive themeAll = themeList.concat(themeExtra)
   derive darkNow = appearance == "dark" or (appearance == "auto" and sysApp == "dark")
@@ -1424,6 +1467,14 @@ component Regina
   derive tabFill = ui.fill
   derive tabHoverFill = ui.fill
   derive amberSoft = "light-dark(rgba(217, 119, 6, 0.10), rgba(245, 158, 11, 0.12))"
+  derive greenSoft = "light-dark(rgba(22, 163, 74, 0.11), rgba(74, 222, 128, 0.14))"
+  derive greenInk = "light-dark(#15803d, #4ade80)"
+  derive netUrlDraft = netUrlTouched ? netUrl : net.controlUrl
+  derive netHostDraft = netHostTouched ? netHost : net.hostname
+  derive netHasKeyEffective = netAuthKey.trim() != "" or (net.hasAuthKey and not netClearKey)
+  derive netCanConnect = net.embeddedAvailable and netUrlDraft.trim() != "" and netUrlErr == "" and not pending(netDid)
+  derive netEmbeddedDot = net.embeddedState == "running" ? "-exact-system-green" : (net.embeddedState == "needs_login" or net.embeddedState == "starting" or net.embeddedState == "connecting" ? "-exact-system-orange" : (net.embeddedState == "error" ? ui.danger : ui.faint))
+  derive netSummaryDot = net.summaryTone == "ok" ? "-exact-system-green" : (net.summaryTone == "warn" ? "-exact-system-orange" : (net.summaryTone == "error" ? ui.danger : ui.faint))
   derive isMac = page.platform == "macos"
   derive switchQ = switcherQuery.trim().toLowerCase()
   // Go to...: the spaces with a matching tab, their matching tabs in one list (what Up, Down and Alt+1..9 walk), and
@@ -2809,7 +2860,7 @@ component Regina
       nav = desktop ? push(nav, path("page", "general")) : push(nav, "/settings")
   // app.settings: a section opens its page at once (app.settings:keyboard, or a key bound with {"section": "keyboard"}).
   action openSettingsAt(section: string)
-    if desktop and settingsDepth == 0 and ["general", "hosts", "machines", "interface", "themes", "terminal", "keyboard", "developer", "about"].includes(section)
+    if desktop and settingsDepth == 0 and ["general", "hosts", "network", "machines", "interface", "themes", "terminal", "keyboard", "developer", "about"].includes(section)
       settingsQuery = ""
       nav = push(nav, path("page", section))
     else
@@ -4021,6 +4072,87 @@ component Regina
       toast = reply(exported)
   action clearLogs
     send cleared = clearLogs()
+  action openNetworkSettings
+    netErr = ""
+    netNote = ""
+    if desktop
+      openSettingsAt("network")
+    else
+      openPage("network")
+  action editNetUrl(v: string)
+    netUrl = v
+    netUrlTouched = true
+    netErr = ""
+  action editNetHost(v: string)
+    netHost = v
+    netHostTouched = true
+  action editNetAuthKey(v: string)
+    netAuthKey = v
+    if v.trim() != ""
+      netClearKey = false
+  action clearSavedNetKey
+    netAuthKey = ""
+    netClearKey = true
+    netNote = "Saved pre-auth key will be cleared when you connect."
+  action setNetMode(m: string)
+    netErr = ""
+    netNote = ""
+    tailnetHintDismissed = false
+    send netDid = networkSetMode(m)
+  action connectHeadscale
+    if netCanConnect
+      netErr = ""
+      netNote = ""
+      let authKeyVal = netAuthKey
+      let clearKey = netClearKey
+      netAuthKey = ""
+      netClearKey = false
+      send netDid = networkConnect(netUrlDraft, netHostDraft, authKeyVal, clearKey)
+  action reconnectHeadscale
+    netErr = ""
+    netNote = ""
+    send netDid = networkReconnect()
+  action logoutHeadscale
+    netErr = ""
+    netNote = ""
+    netUrl = ""
+    netHost = ""
+    netAuthKey = ""
+    netClearKey = false
+    netUrlTouched = false
+    netHostTouched = false
+    send netDid = networkLogout()
+  action openHeadscaleLogin
+    netErr = ""
+    send netLoginOpened = networkOpenLoginUrl()
+  action refreshNetwork
+    netErr = ""
+    netNote = ""
+    send netDid = networkRefresh()
+  action copyNetValue(v: string)
+    if v != ""
+      send netCopied = networkCopy(v)
+  action afterNetDid
+    let err = reply(netDid)
+    if err != ""
+      netErr = err
+    else
+      netErr = ""
+      netUrlTouched = false
+      netHostTouched = false
+  action afterNetLoginOpen
+    let err = reply(netLoginOpened)
+    if err != ""
+      netErr = err
+    else if replyId(netLoginOpened) != ""
+      openURL(replyId(netLoginOpened))
+  action afterNetCopy
+    let out = replyId(netCopied)
+    if out != ""
+      copyText(out)
+    toast = "Copied"
+  action dismissTailnetHint
+    tailnetHintDismissed = true
 
   // The app's colours reach every component of this file (Exact's provide/inject, as its exact-live sample themes its views).
   provide
@@ -4056,6 +4188,26 @@ component Regina
                       text "Connect to Remote Host"
                     button press=setDemo(true) testId="empty-demo"
                       text "Try Demo Mode"
+                  column gap=8 width="100%" max-width=360 padding="8px 16px 0" align-items="stretch" testId="empty-network"
+                    if net.mode == "embedded" and net.embeddedState == "running"
+                      button press=openNetworkSettings appearance="none" display="flex" align-items="center" gap=8 padding="8px 12px" border-radius=10 background-color=greenSoft testId="empty-net-connected"
+                        view width=8 height=8 border-radius=4 background-color="-exact-system-green" flex-shrink=0 aria-hidden=true
+                        text (net.embeddedIpv4 != "" ? `Built-in Headscale · ${net.embeddedIpv4}` : "Built-in Headscale · Connected") font="-exact-footnote" font-weight=600 color=greenInk flex=1 min-width=0 text-align="left" line-clamp=1
+                        image "symbol:forward-chevron" color=greenInk aria-hidden=true
+                    else if net.mode == "system" and net.systemRunning
+                      button press=openNetworkSettings appearance="none" display="flex" align-items="center" gap=8 padding="8px 12px" border-radius=10 background-color=greenSoft testId="empty-net-connected"
+                        view width=8 height=8 border-radius=4 background-color="-exact-system-green" flex-shrink=0 aria-hidden=true
+                        text (net.systemIpv4 != "" ? `System Tailscale · ${net.systemIpv4}` : "System Tailscale · Connected") font="-exact-footnote" font-weight=600 color=greenInk flex=1 min-width=0 text-align="left" line-clamp=1
+                        image "symbol:forward-chevron" color=greenInk aria-hidden=true
+                    else
+                      row align-items="center" gap=8 padding="8px 12px" border-radius=10 background-color=ui.raised border-width=1 border-style="solid" border-color=ui.border testId="empty-net-card"
+                        view width=8 height=8 border-radius=4 background-color=netSummaryDot flex-shrink=0 aria-hidden=true
+                        text (net.mode == "embedded" and net.embeddedState == "unconfigured" ? "Built-in Headscale · Not set up" : net.summaryLabel) font="-exact-footnote" color=ui.muted flex=1 min-width=0 line-clamp=1
+                        button press=openNetworkSettings buttonStyle="bordered" testId="empty-net-setup"
+                          text (net.needsSetup ? "Set Up" : "Network")
+                    if net.showSystemSwitchHint
+                      button press=setNetMode("system") appearance="none" display="flex" align-items="center" justify-content="center" gap=6 padding="6px 10px" border-radius=8 background-color=ui.fill testId="empty-net-use-system"
+                        text (net.systemIpv4 != "" ? `Tailscale detected (${net.systemIpv4}) · Use System Tailscale` : "Tailscale detected · Use System Tailscale") font="-exact-caption1" color=ui.fg line-clamp=1
             else if home.ready and home.empty == "no-match"
               column position="absolute" inset=0 display="flex" padding-bottom=22 testId="empty-pane"
                 EmptyState(symbol="symbol:search", title="No Matching Sessions", message="Try another search or clear the filters.")
@@ -4124,6 +4276,18 @@ component Regina
                 text (prevSt.codexTrustMessage != "" ? prevSt.codexTrustMessage : "Codex resume hook is installed. Open Codex and run /hooks to trust it so lost Codex sessions can resume.") flex=1 min-width=0 font="-exact-footnote" color=amberInk testId="codex-hooks-banner-text"
                 button press=dismissCodexTrust buttonStyle="bordered" testId="codex-hooks-dismiss"
                   text "Dismiss"
+            if net.tailnetUnreachable and not tailnetHintDismissed and not demoMode
+              row role="status" gap=8 align-items="center" padding="8px 16px" background-color=amberSoft testId="tailnet-recovery-banner"
+                view width=8 height=8 border-radius=4 background-color=amberInk flex-shrink=0 aria-hidden=true
+                text (net.systemRunning ? "Tailnet hosts need a private network connection. System Tailscale is running on this device." : "Tailnet hosts are unreachable. Connect with Regina's built-in Headscale client or start System Tailscale.") flex=1 min-width=0 font="-exact-footnote" color=amberInk testId="tailnet-recovery-text"
+                if net.systemRunning
+                  button press=setNetMode("system") buttonStyle="bordered" testId="tailnet-recovery-switch"
+                    text "Switch to System Tailscale"
+                else
+                  button press=openNetworkSettings buttonStyle="bordered" testId="tailnet-recovery-setup"
+                    text "Set Up Built-in Headscale"
+                button press=dismissTailnetHint appearance="none" aria-label="Dismiss" padding="4px" testId="tailnet-recovery-dismiss"
+                  image "symbol:close" color=amberInk width=12 height=12
             if home.bannerKind != ""
               row role="status" gap=8 align-items="center" padding="8px 16px" background-color=ui.raised testId="banner"
                 if home.bannerKind == "connecting" or home.bannerKind == "reconnecting"
@@ -5032,6 +5196,26 @@ component Regina
                   else
                     button press=openPasted buttonStyle="filled" disabled=(not pasteOk) aria-label="Pair" testId="connect-link-pair"
                       text "Pair"
+              column gap=6 padding-top=4 testId="connect-network"
+                if net.mode == "embedded" and net.embeddedState == "running"
+                  button press=openNetworkSettings appearance="none" display="flex" align-items="center" gap=8 padding="8px 12px" border-radius=10 background-color=greenSoft testId="connect-net-connected"
+                    view width=8 height=8 border-radius=4 background-color="-exact-system-green" flex-shrink=0 aria-hidden=true
+                    text (net.embeddedIpv4 != "" ? `Built-in Headscale · ${net.embeddedIpv4}` : "Built-in Headscale · Connected") font="-exact-footnote" font-weight=600 color=greenInk flex=1 min-width=0 text-align="left" line-clamp=1
+                    image "symbol:forward-chevron" color=greenInk aria-hidden=true
+                else if net.mode == "system" and net.systemRunning
+                  button press=openNetworkSettings appearance="none" display="flex" align-items="center" gap=8 padding="8px 12px" border-radius=10 background-color=greenSoft testId="connect-net-connected"
+                    view width=8 height=8 border-radius=4 background-color="-exact-system-green" flex-shrink=0 aria-hidden=true
+                    text (net.systemIpv4 != "" ? `System Tailscale · ${net.systemIpv4}` : "System Tailscale · Connected") font="-exact-footnote" font-weight=600 color=greenInk flex=1 min-width=0 text-align="left" line-clamp=1
+                    image "symbol:forward-chevron" color=greenInk aria-hidden=true
+                else
+                  row align-items="center" gap=8 padding="8px 12px" border-radius=10 background-color=ui.raised border-width=1 border-style="solid" border-color=ui.border testId="connect-net-card"
+                    view width=8 height=8 border-radius=4 background-color=netSummaryDot flex-shrink=0 aria-hidden=true
+                    text (net.mode == "embedded" and net.embeddedState == "unconfigured" ? "Built-in Headscale · Not set up" : net.summaryLabel) font="-exact-footnote" color=ui.muted flex=1 min-width=0 line-clamp=1
+                    button press=openNetworkSettings buttonStyle="bordered" testId="connect-net-setup"
+                      text (net.needsSetup ? "Set Up" : "Network")
+                if net.showSystemSwitchHint
+                  button press=setNetMode("system") appearance="none" display="flex" align-items="center" justify-content="center" gap=6 padding="6px 10px" border-radius=8 background-color=ui.fill testId="connect-net-use-system"
+                    text (net.systemIpv4 != "" ? `Tailscale detected (${net.systemIpv4}) · Use System Tailscale` : "Tailscale detected · Use System Tailscale") font="-exact-caption1" color=ui.fg line-clamp=1
         if e.name == "manual"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="manual-form" position="absolute" inset=0 testId="route-manual"
             header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
@@ -5173,6 +5357,7 @@ component Regina
                 section
                   SettingLink(page="general", icon="symbol:icon.set-general", tile="#8e8e93", label="General", value="")
                   SettingLink(page="hosts", icon="symbol:icon.set-hosts", tile="#bf5af2", label="Remote Hosts", value=`${hostList.length}`)
+                  SettingLink(page="network", icon="symbol:icon.set-network", tile="#32ade6", label="Network", value=net.summaryLabel)
                   SettingLink(page="machines", icon="symbol:icon.set-hosts", tile="#64d2ff", label="Machines", value="")
                 section
                   SettingLink(page="interface", icon="symbol:icon.set-interface", tile="#0a84ff", label="Interface", value=appearanceLabel(appearance))
@@ -5207,6 +5392,7 @@ component Regina
                     else
                       SettingsNavItem(page="general", icon="symbol:icon.set-general", tile="#8e8e93", label="General", current=(navPage(e.params.page) == "general"), onPick=showPage)
                       SettingsNavItem(page="hosts", icon="symbol:icon.set-hosts", tile="#bf5af2", label="Remote Hosts", current=(navPage(e.params.page) == "hosts"), onPick=showPage)
+                      SettingsNavItem(page="network", icon="symbol:icon.set-network", tile="#32ade6", label="Network", current=(navPage(e.params.page) == "network"), onPick=showPage)
                       SettingsNavItem(page="machines", icon="symbol:icon.set-hosts", tile="#64d2ff", label="Machines", current=(navPage(e.params.page) == "machines"), onPick=showPage)
                       SettingsNavItem(page="interface", icon="symbol:icon.set-interface", tile="#0a84ff", label="Interface", current=(navPage(e.params.page) == "interface"), onPick=showPage)
                       SettingsNavItem(page="themes", icon="symbol:icon.set-themes", tile="#ff375f", label="Themes", current=(navPage(e.params.page) == "themes"), onPick=showPage)
@@ -5236,6 +5422,7 @@ component Regina
                 row gap=6 padding="0 12px 8px"
                   SettingsTab(page="general", label="General", current=(navPage(e.params.page) == "general"), onPick=showPage)
                   SettingsTab(page="hosts", label="Remote Hosts", current=(navPage(e.params.page) == "hosts"), onPick=showPage)
+                  SettingsTab(page="network", label="Network", current=(navPage(e.params.page) == "network"), onPick=showPage)
                   SettingsTab(page="machines", label="Machines", current=(navPage(e.params.page) == "machines"), onPick=showPage)
                   SettingsTab(page="interface", label="Interface", current=(navPage(e.params.page) == "interface"), onPick=showPage)
                   SettingsTab(page="themes", label="Themes", current=(navPage(e.params.page) == "themes"), onPick=showPage)
@@ -5418,6 +5605,120 @@ component Regina
                 section
                   button press=openConnect testId="hosts-connect"
                     text "Connect to Remote Host"
+              if e.params.page == "network"
+                section testId="network-mode-section"
+                  header
+                    text "Tailnet Mode"
+                  row
+                    row role="radiogroup" aria-label="Tailnet Mode" flex=1 testId="network-mode-switcher"
+                      if painted
+                        button role="radio" aria-checked=(net.mode == "embedded") press=setNetMode("embedded") flex=1 padding-top=5 padding-bottom=3 testId="net-mode-embedded"
+                          text "Embedded Headscale"
+                        button role="radio" aria-checked=(net.mode == "system") press=setNetMode("system") flex=1 padding-top=5 padding-bottom=3 testId="net-mode-system"
+                          text (net.systemDetected ? "System Tailscale (Detected)" : "System Tailscale")
+                      else
+                        button role="radio" aria-checked=(net.mode == "embedded") press=setNetMode("embedded") flex=1 testId="net-mode-embedded"
+                          text "Embedded Headscale"
+                        button role="radio" aria-checked=(net.mode == "system") press=setNetMode("system") flex=1 testId="net-mode-system"
+                          text (net.systemDetected ? "System Tailscale (Detected)" : "System Tailscale")
+                  footer
+                    text "Built-in Headscale connects directly inside Regina without installing the Tailscale app. System Tailscale uses an existing Tailscale installation on this device." testId="network-mode-caption"
+                if net.mode == "embedded"
+                  section testId="headscale-status-section"
+                    header
+                      text "Built-in Headscale"
+                    row align-items="center" gap=10 testId="headscale-status-row"
+                      view width=10 height=10 border-radius=5 background-color=netEmbeddedDot flex-shrink=0 aria-hidden=true testId="headscale-status-dot"
+                      column flex=1 min-width=0 gap=2
+                        text net.embeddedStateLabel font-weight=600 testId="headscale-state-label"
+                        if net.embeddedMagicDns != ""
+                          text net.embeddedMagicDns font="-exact-footnote" color=ui.muted line-clamp=1 testId="headscale-magic-dns"
+                      if net.embeddedState == "starting" or net.embeddedState == "connecting"
+                        progress aria-label="Connecting"
+                      if net.embeddedIpv4 != ""
+                        button press=copyNetValue(net.embeddedIpv4) buttonStyle="bordered" aria-label="Copy Tailnet IPv4" testId="headscale-copy-ip"
+                          text net.embeddedIpv4
+                    if net.embeddedDerp != ""
+                      DiagRow(label="Relay Region", value=net.embeddedDerp, id="headscale-derp")
+                    if net.embeddedError != "" or netErr != ""
+                      row testId="headscale-error-row"
+                        text (netErr != "" ? netErr : net.embeddedError) font="-exact-footnote" color=ui.danger white-space="pre-wrap" flex=1 testId="headscale-error"
+                    if netNote != ""
+                      row testId="headscale-note-row"
+                        text netNote font="-exact-footnote" color=ui.muted flex=1
+                  if net.embeddedState == "needs_login" and net.embeddedBrowseUrl != ""
+                    section testId="headscale-login-card"
+                      header
+                        text "Sign In to Headscale"
+                      row background-color=amberSoft
+                        column flex=1 min-width=0 gap=8 padding="4px 0"
+                          text "Approve this device in your Headscale server. Regina connects automatically once sign-in completes." font="-exact-footnote" color=amberInk white-space="pre-wrap" testId="headscale-login-note"
+                          row gap=8 flex-wrap="wrap"
+                            if painted
+                              button press=openHeadscaleLogin buttonStyle="filled" padding-top=8 padding-bottom=6 testId="headscale-open-login"
+                                text "Open Sign-In Page"
+                              button press=copyNetValue(net.embeddedBrowseUrl) buttonStyle="bordered" padding-top=7 padding-bottom=5 testId="headscale-copy-login"
+                                text "Copy Login Link"
+                            else
+                              button press=openHeadscaleLogin buttonStyle="filled" testId="headscale-open-login"
+                                text "Open Sign-In Page"
+                              button press=copyNetValue(net.embeddedBrowseUrl) buttonStyle="bordered" testId="headscale-copy-login"
+                                text "Copy Login Link"
+                  section testId="headscale-config-section"
+                    header
+                      text "Headscale Server"
+                    row
+                      column flex=1 min-width=0 gap=4
+                        text "Headscale Server URL" font="-exact-footnote" color=ui.muted
+                        input id="field-headscale-url" value=netUrlDraft input=editNetUrl submit=connectHeadscale placeholder="https://headscale.example.com" aria-label="Headscale Server URL" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck=false aria-invalid=(netUrlErr != "") testId="headscale-url"
+                        if netUrlErr != ""
+                          text netUrlErr font="-exact-footnote" color=ui.danger testId="headscale-url-error"
+                    row
+                      column flex=1 min-width=0 gap=4
+                        text "Device Name (Optional)" font="-exact-footnote" color=ui.muted
+                        input id="field-headscale-host" value=netHostDraft input=editNetHost submit=connectHeadscale placeholder=net.defaultHostname aria-label="Device Name" autocapitalize="off" autocorrect="off" spellcheck=false testId="headscale-hostname"
+                    row
+                      column flex=1 min-width=0 gap=4
+                        row align-items="center" gap=8
+                          text "Pre-Auth Key (Optional)" font="-exact-footnote" color=ui.muted flex=1
+                          if net.hasAuthKey and not netClearKey
+                            text "Saved in Keychain" font="-exact-caption1" color=greenInk testId="headscale-key-saved"
+                            button press=clearSavedNetKey buttonStyle="bordered" testId="headscale-key-clear"
+                              text "Clear"
+                        input id="field-headscale-key" value=netAuthKey input=editNetAuthKey submit=connectHeadscale type="password" placeholder=(net.hasAuthKey and not netClearKey ? "Replace saved pre-auth key" : "Optional Headscale pre-auth key") aria-label="Pre-Auth Key" autocapitalize="off" autocorrect="off" spellcheck=false testId="headscale-auth-key"
+                    row
+                      if painted
+                        button press=connectHeadscale buttonStyle="filled" flex=1 padding-top=8 padding-bottom=6 disabled=(not netCanConnect) testId="headscale-connect"
+                          text (netHasKeyEffective ? "Connect with Key" : "Connect & Sign In")
+                      else
+                        button press=connectHeadscale buttonStyle="filled" flex=1 disabled=(not netCanConnect) testId="headscale-connect"
+                          text (netHasKeyEffective ? "Connect with Key" : "Connect & Sign In")
+                    if net.embeddedConfigured or net.embeddedState == "running" or net.embeddedState == "needs_login" or net.embeddedState == "error"
+                      button press=reconnectHeadscale disabled=pending(netDid) testId="headscale-reconnect"
+                        text "Reconnect"
+                      button press=logoutHeadscale destructive=true disabled=pending(netDid) testId="headscale-logout"
+                        text "Sign Out & Reset"
+                    footer
+                      text "Pre-auth keys are stored only in your device's secure Keychain/Keystore and are never written to settings files or logs." testId="headscale-security-footer"
+                section testId="system-tailscale-section"
+                  header
+                    text "System Tailscale"
+                  row align-items="center" gap=10 testId="system-tailscale-row"
+                    view width=10 height=10 border-radius=5 background-color=(net.systemRunning ? "-exact-system-green" : (net.systemDetected ? "-exact-system-orange" : ui.faint)) flex-shrink=0 aria-hidden=true testId="system-tailscale-dot"
+                    column flex=1 min-width=0 gap=2
+                      text (net.systemRunning ? (net.systemIpv4 != "" ? `Tailscale active · ${net.systemIpv4}` : "Tailscale active") : (net.systemDetected ? "Tailscale installed · Stopped" : "Not detected on this device")) font-weight=500 testId="system-tailscale-status"
+                      if net.systemMagicDns != ""
+                        text net.systemMagicDns font="-exact-footnote" color=ui.muted line-clamp=1 testId="system-tailscale-dns"
+                    button press=refreshNetwork buttonStyle="bordered" disabled=pending(netDid) testId="network-refresh"
+                      text "Refresh"
+                  if net.mode == "embedded" and net.systemDetected
+                    button press=setNetMode("system") disabled=pending(netDid) testId="switch-to-system-tailscale"
+                      text "Switch to System Tailscale"
+                  if net.mode == "system"
+                    button press=setNetMode("embedded") disabled=pending(netDid) testId="switch-to-embedded-headscale"
+                      text "Switch to Embedded Headscale"
+                  footer
+                    text (net.mode == "system" ? "Built-in Headscale is stopped while System Tailscale mode is active, using zero background memory." : "When Built-in Headscale is not configured, Regina falls back to your system network routes automatically.") testId="system-tailscale-footer"
               if e.params.page == "interface"
                 section
                   header
@@ -5723,6 +6024,12 @@ component Regina
                     input type="checkbox" switch checked=demoMode change=setDemo aria-label="Demo Mode" testId="set-demo"
                   footer
                     text "Simulated hosts and sessions, for trying Regina without a server."
+                section testId="diag-network"
+                  header
+                    text "Network"
+                  DiagRow(label="Mesh Mode", value=(net.mode == "embedded" ? "Embedded Headscale" : "System Tailscale"), id="diag-mesh-mode")
+                  DiagRow(label="Built-in Headscale", value=(net.embeddedIpv4 != "" ? `${net.embeddedStateLabel} (${net.embeddedIpv4})` : net.embeddedStateLabel), id="diag-embedded-headscale")
+                  DiagRow(label="System Tailscale", value=(net.systemRunning ? (net.systemIpv4 != "" ? `Active (${net.systemIpv4})` : "Active") : (net.systemDetected ? "Detected (Stopped)" : "Not detected")), id="diag-system-tailscale")
                 for d in diag key=d.id
                   section
                     header

@@ -494,9 +494,11 @@ fn an_unreadable_old_secret_is_left_alone() {
     assert_eq!(app.store.get("regina.hosts"), Some("not json"));
 }
 
+type PanePlaces = Vec<(String, String, String, String)>;
+
 /// The keys of the panes the layout source answers for `key`'s tab, in tree order, and the places:
 /// (left, top, width, height) as CSS percents.
-fn pane_layout(app: &mut App, key: &str) -> (Vec<String>, Vec<(String, String, String, String)>, usize) {
+fn pane_layout(app: &mut App, key: &str) -> (Vec<String>, PanePlaces, usize) {
     let l = app.ask("paneLayout", &[s(key), Value::Number(now()), Value::Bool(false)]);
     let keys = list(field(&l, 8)).iter().map(text).collect();
     let places = list(field(&l, 5))

@@ -113,6 +113,9 @@ else
     # Exact has no "report the path only": the same command names the binary,
     # and its cargo build relinks nothing while the sources are unchanged.
     note "--skip-build: asking Exact for the binary it already built"
+  elif ! "$ROOT/scripts/build-tsnet-libs.sh" --verify-only --target linux-x86_64 >/dev/null 2>&1; then
+    note "building libregina_tsnet for linux-x86_64"
+    "$ROOT/scripts/build-tsnet-libs.sh" --strict --target linux-x86_64
   fi
   note "bun regina/exact.mjs linux --json (log: $log)"
   set +e

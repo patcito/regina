@@ -4068,6 +4068,7 @@ dependencies = [
  "regina-client",
  "regina-terminal",
  "regina-tray",
+ "regina-tsnet",
  "regina-vt",
  "serde_json",
  "zune-jpeg",
@@ -4126,6 +4127,16 @@ dependencies = [
  "ksni",
  "png",
  "zbus",
+]
+
+[[package]]
+name = "regina-tsnet"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "libloading",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

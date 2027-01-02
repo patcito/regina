@@ -151,6 +151,11 @@ else
     in_mobile ZIG -- ../scripts/build-mobile-libs.sh --target "$libs_csv"
     unlock
   fi
+  tsnet_csv="linux-x86_64,macos-$libs_arch"
+  if [ "$SKIP_BUILD" != 1 ] && ! "$ROOT/scripts/build-tsnet-libs.sh" --verify-only --target "$tsnet_csv" >/dev/null 2>&1; then
+    note "building libregina_tsnet for $tsnet_csv"
+    EXACT_APPLE_SDK="$sdk" "$ROOT/scripts/build-tsnet-libs.sh" --strict --target "$tsnet_csv"
+  fi
 
   # The Exact SDK at the pin, with Regina's macOS patch applied (fetch-exact
   # does both): without the patch Exact takes the Mac target from this host.

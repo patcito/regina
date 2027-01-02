@@ -42,6 +42,9 @@ use regina_terminal::{Link, LinkDown};
 pub const TOPIC_NET: &str = "regina.net";
 pub const TOPIC_SCREEN: &str = "regina.screen";
 
+type WorkspacesCache = Arc<Mutex<HashMap<ConnId, (u64, Vec<Workspace>)>>>;
+type HistoryCache = Arc<Mutex<HashMap<ConnId, (u64, Vec<String>)>>>;
+
 /// The network, shared by the screens' backend and the terminals' links.
 /// `Network`'s calls are non-blocking, so the lock is held for a moment only.
 #[derive(Clone)]
@@ -52,15 +55,25 @@ pub struct Wire {
     /// Cached `regina_app::model::Workspace` list per connection, keyed by `Client::workspaces_rev()`.
     /// Avoids cloning `TerminalInfo` (and its `raw: serde_json::Value` `BTreeMap`) and re-running
     /// `programs::of` on every tick / terminal frame when neither layout nor terminals changed.
-    workspaces_cache: Arc<Mutex<HashMap<ConnId, (u64, Vec<Workspace>)>>>,
+    workspaces_cache: WorkspacesCache,
     /// Cached formatted history lines per connection, keyed by `Client::history_rev()`.
-    history_cache: Arc<Mutex<HashMap<ConnId, (u64, Vec<String>)>>>,
+    history_cache: HistoryCache,
 }
 
 impl Wire {
     /// A network that wakes the view on `native` when something arrives.
     pub fn new(native: Native) -> Wire {
-        let net = Network::default();
+        Self::from_network(native, Network::default())
+    }
+
+    /// A network wired with a userspace mesh dialer (for example embedded
+    /// Headscale) so tailnet QUIC, pinned-TLS TCP, and SSH dials route through
+    /// the mesh when active and fall back to OS sockets otherwise.
+    pub fn with_mesh(native: Native, mesh: Arc<dyn regina_client::mesh::MeshDialer>) -> Wire {
+        Self::from_network(native, Network::with_mesh(regina_client::Options::default(), mesh))
+    }
+
+    fn from_network(native: Native, net: Network) -> Wire {
         let hosts: Arc<Mutex<HashMap<ConnId, String>>> = Arc::new(Mutex::new(HashMap::new()));
         let hosts_for_wake = hosts.clone();
         let announce = native;
